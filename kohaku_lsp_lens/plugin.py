@@ -70,16 +70,20 @@ def render(d: DiagnosticItem) -> str:
 
 class LspLensPlugin(BasePlugin):
     name = "lsp_lens"
+    description = "Automatic edit-time diagnostics, commit guard, and lean symbol navigation."
     doc_prefix = "lsp"
 
     def __init__(self, **options):
         super().__init__()
-        self.overrides = LensSettings.model_validate(options).model_dump(
-            exclude_unset=True
-        )
+        cleaned = LensSettings.model_validate(options).model_dump(exclude_unset=True)
+        self.options = dict(cleaned)
+        self.overrides = dict(cleaned)
         self.context: PluginContext | None = None
         self.binding: Binding | None = None
         self.pending: dict[object, tuple[Binding, Path, Check]] = {}
+
+    def refresh_options(self) -> None:
+        self.overrides = dict(self.options)
 
     @classmethod
     def option_schema(cls) -> dict:
