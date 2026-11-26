@@ -1,0 +1,40 @@
+name: kohaku-lsp-lens
+version: 0.1.0
+framework: ">=2.2.0,<3.0.0"
+license: MIT
+author: leafmoone
+description: Local edit diagnostics and language-server navigation for KohakuTerrarium.
+repository: https://github.com/leafmoone/kohaku-lsp-lens
+plugins:
+  - name: lsp_lens
+    module: kohaku_lsp_lens.plugin
+    class: LspLensPlugin
+creatures:
+  - name: lsp_coder
+    description: Software engineering creature with automatic LSP Lens diagnostics.
+ui:
+  sdk: ">=1.2,<2"
+  root: ui
+  entry: ui/index.js
+  styles: [ui/style.css]
+  i18n:
+    en: ui/i18n/en.json
+    zh-CN: ui/i18n/zh-CN.json
+    zh-TW: ui/i18n/zh-TW.json
+  api: kohaku_lsp_lens.routes:router
+  contributes:
+    - { kind: settings, id: preferences, label: LSP Lens, owner: package }
+    - kind: overlay
+      id: stage
+      label: LSP Lens Stage
+      owner: package
+      anchor: top-left
+      width: 1
+      height: 1
+      draggable: false
+      resizable: false
+      clickThrough: true
+      defaultVisible: true
+    - { kind: tab, id: inspector, label: LSP Lens, owner: package }
+    - { kind: graph-badge, id: diag-badge, label: LSP Diagnostics, owner: package, nodes: [creature] }
+    - { kind: command, id: toggle-lsp-lens, label: Toggle LSP Lens, shortcut: Ctrl+Alt+L }

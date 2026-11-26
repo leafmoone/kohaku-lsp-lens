@@ -1,0 +1,7 @@
+name: lsp_coder
+base_config: "@kt-biome/creatures/swe"
+plugins:
+  - name: lsp_lens
+    type: package
+    module: kohaku_lsp_lens.plugin
+    class: LspLensPlugin

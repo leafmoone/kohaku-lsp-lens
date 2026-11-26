@@ -1,0 +1,300 @@
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from kohakuterrarium.api.auth.config import AuthConfig
+from kohakuterrarium.builtins.tool_catalog import get_builtin_tool
+from kohakuterrarium.builtins.tools.files.multi_edit import MultiEditTool
+from kohakuterrarium.builtins.tools.files.write import WriteTool
+from kohakuterrarium.modules.plugin.base import PluginBlockError, PluginContext
+from kohakuterrarium.modules.plugin.manager.manager import PluginManager
+from kohakuterrarium.modules.tool.base import ToolContext
+from kohakuterrarium.packages.manifest import _validate_package
+from kohakuterrarium.packages.slots.ui import parse_ui_slot
+from kohakuterrarium.utils.file.guard import FileReadState
+
+from kohaku_lsp_lens.broker import BROKER
+from kohaku_lsp_lens.lsp_client import LspPool, uri_path
+from kohaku_lsp_lens.models import (
+    LensStatusResponse,
+    NavigationArgs,
+    OutlineResponse,
+    ScanResponse,
+)
+from kohaku_lsp_lens.plugin import LspLensPlugin
+from kohaku_lsp_lens.routes import router
+from kohaku_lsp_lens.runners import binary, check_file
+from kohaku_lsp_lens.symbols import local_navigation
+from kohaku_lsp_lens.tools import LensTool
+
+
+def test_pyright_real(tmp_path):
+    async def run():
+        pool = LspPool()
+        lib = tmp_path / "helper.py"
+        path = tmp_path / "main.py"
+        lib.write_text("def add(n: int) -> int:\n    return n + 1\n", encoding="utf-8")
+        text = 'from helper import add\n\nanswer = add("bad")\n'
+        path.write_text(text, encoding="utf-8")
+        exe = binary(tmp_path, "pyright-langserver")
+        assert exe
+        try:
+            diag = await check_file(pool, tmp_path, path, 8, False)
+            assert not diag.failures and any(
+                d.severity == "error" and d.line == 3 and d.column == 14
+                for d in diag.diagnostics
+            )
+            client = pool.clients[tmp_path, "python"]
+            proc = client.process
+            assert proc and proc.returncode is None
+            for method in ("definition", "references", "hover"):
+                params = {
+                    "textDocument": {"uri": path.as_uri()},
+                    "position": {"line": 2, "character": 10},
+                }
+                if method == "references":
+                    params["context"] = {"includeDeclaration": True}
+                result = await pool.call(
+                    tmp_path,
+                    "python",
+                    exe,
+                    8,
+                    "textDocument/" + method,
+                    path,
+                    text,
+                    params,
+                )
+                assert result
+                if method == "definition":
+                    loc = result[0]
+                    assert uri_path(loc["uri"]).resolve() == lib and loc["range"][
+                        "start"
+                    ] == {"line": 0, "character": 4}
+                elif method == "references":
+                    assert any(
+                        uri_path(loc["uri"]).resolve() == path
+                        and loc["range"]["start"] == {"line": 2, "character": 9}
+                        for loc in result
+                    )
+                else:
+                    assert "add" in json.dumps(result) and "int" in json.dumps(result)
+            path.write_text(text.replace('"bad"', "3"), encoding="utf-8")
+            clean = await check_file(pool, tmp_path, path, 8, False)
+            assert not clean.failures and not clean.diagnostics
+            assert (
+                pool.clients[tmp_path, "python"].process is proc
+                and client.documents[path.as_uri()][0] == 2
+            )
+        finally:
+            await pool.stop_all()
+        assert proc.returncode is not None and not pool.clients
+
+    asyncio.run(run())
+
+
+def test_kt_hooks_real(tmp_path, monkeypatch):
+    monkeypatch.setenv("KT_CONFIG_DIR", str(tmp_path / "config"))
+    root = tmp_path / "work"
+    root.mkdir()
+
+    async def run():
+        manager = PluginManager()
+        plugin = LspLensPlugin(timeout_ms=8000)
+        manager.register(plugin)
+        await manager.load_all(
+            PluginContext(
+                agent_name="coder", working_dir=root, session_id="integration"
+            ),
+            strict=True,
+        )
+        ctx = ToolContext(
+            agent_name="coder",
+            session=None,
+            working_dir=root,
+            file_read_state=FileReadState(),
+        )
+        count = 0
+
+        async def call(tool, args):
+            nonlocal count
+            count += 1
+            wrap = manager.wrap_method(
+                "pre_tool_execute",
+                "post_tool_execute",
+                tool.execute,
+                input_kwarg="args",
+                extra_kwargs={
+                    "tool_name": tool.tool_name,
+                    "context": ctx,
+                    "job_id": str(count),
+                },
+            )
+            return await wrap(args, context=ctx)
+
+        try:
+            assert {t.to_schema().name for t in plugin.contribute_tools()} == {
+                "lsp_diagnostics",
+                "lsp_outline",
+                "lsp_read_symbol",
+                "lsp_navigation",
+            }
+            status = await call(
+                WriteTool(), {"path": "main.py", "content": 'answer: int = "wrong"\n'}
+            )
+            assert (
+                status.success
+                and "STOP" in status.output
+                and "main.py:1:" in status.output
+                and "answer: int" in status.output
+            )
+            bash = get_builtin_tool("bash")
+            assert bash
+            with pytest.raises(PluginBlockError, match="main.py:1:"):
+                await call(bash, {"command": "git commit -m test"})
+            assert (await call(bash, {"command": "echo 'git commit -m test'"})).success
+            fixed = await call(
+                MultiEditTool(),
+                {"path": "main.py", "edits": [{"old": '"wrong"', "new": "4"}]},
+            )
+            assert fixed.success and "Resolved 1" in fixed.output, fixed
+            ws = BROKER.status(root).workspaces
+            stats = next(w for w in ws if w.workspace == str(root))
+            assert stats.caught_errors_total == stats.fixed_errors_total == 1
+            # Reach the actual Git executable without creating a commit.
+            assert (
+                await call(bash, {"command": "git commit -h"})
+            ).exit_code is not None
+        finally:
+            await plugin.on_unload()
+
+    asyncio.run(run())
+
+
+def test_symbols(tmp_path, monkeypatch):
+    monkeypatch.setenv("KT_CONFIG_DIR", str(tmp_path / "config"))
+    (tmp_path / "one.py").write_text(
+        'class A:\n    @staticmethod\n    async def render(x: int, /, *, y: str = "x") -> str:\n        """Render a value."""\n        return y * x\n\nclass B:\n    pass\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "caller.py").write_text(
+        "from one import A as Painter\n\nvalue = Painter()\n", encoding="utf-8"
+    )
+    (tmp_path / "unrelated.py").write_text("class A: pass\n", encoding="utf-8")
+    for action in ("definition", "references", "hover"):
+        found = local_navigation(
+            tmp_path,
+            NavigationArgs(action=action, path="caller.py"),
+            tmp_path / "caller.py",
+            "python",
+            "Painter",
+        )
+        assert found["source_engine"] == "python-ast"
+        assert [(row["path"], row["line"]) for row in found["results"]] == (
+            [("caller.py", 3)] if action == "references" else [("one.py", 1)]
+        )
+    (tmp_path / "two.js").write_text(
+        'export class A {\n  render(x) {\n    return "}" + x;\n  }\n}\n',
+        encoding="utf-8",
+    )
+
+    async def run():
+        ctx = ToolContext(agent_name="coder", session=None, working_dir=tmp_path)
+        try:
+            invalid = tmp_path / "invalid.mjs"
+            invalid.write_text("export const result = ;\n", encoding="utf-8")
+            checked = await check_file(BROKER.pool, tmp_path, invalid, 4, False)
+            assert "node" not in checked.failures and any(
+                d.source == "node" and d.line == 1 and d.severity == "error"
+                for d in checked.diagnostics
+            )
+            for path, span in [("one.py", (2, 5)), ("two.js", (2, 4))]:
+                tree = await LensTool("lsp_outline").execute({"path": path}, ctx)
+                assert tree.success, tree
+                symbol = json.loads(tree.output)["symbols"][0]["children"][0]
+                assert (
+                    symbol["qualname"] == "A.render"
+                    and (symbol["start_line"], symbol["end_line"]) == span
+                )
+                if path.endswith(".py"):
+                    assert (
+                        "-> str" in symbol["signature"]
+                        and symbol["decorators"] == ["@staticmethod"]
+                        and symbol["doc"] == "Render a value."
+                    )
+                body = await LensTool("lsp_read_symbol").execute(
+                    {"path": path, "symbol": "A.render"}, ctx
+                )
+                assert (
+                    body.success
+                    and "return" in body.output
+                    and "class A" not in body.output
+                )
+        finally:
+            await BROKER.pool.stop_all()
+
+    asyncio.run(run())
+
+
+def test_routes_and_manifest(tmp_path, monkeypatch):
+    monkeypatch.setenv("KT_CONFIG_DIR", str(tmp_path / "config"))
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "one.py").write_text("def bad(:\n", encoding="utf-8")
+    app = FastAPI()
+    app.state.auth_config = AuthConfig()
+    app.include_router(router)
+    with TestClient(app) as client:
+        response = client.get("/status", params={"workspace": str(root)})
+        assert response.is_success, response.text
+        got = LensStatusResponse.model_validate(response.json())
+        assert got.active_workspace == str(root) and got.settings.timeout_ms == 4000
+        patch = client.post("/settings", json={"timeout_ms": 700, "max_blockers": 3})
+        assert patch.is_success and patch.json() == {
+            **got.settings.model_dump(),
+            "timeout_ms": 700,
+            "max_blockers": 3,
+        }
+        assert client.post("/settings", json={"timeout_ms": 499}).status_code == 422
+        result = client.post(
+            "/scan",
+            json={"workspace": str(root), "path": "one.py", "severity": "error"},
+        )
+        assert result.is_success, result.text
+        scanned = ScanResponse.model_validate(result.json())
+        assert scanned.error_count == 1 and scanned.diagnostics[0].line == 1
+        (root / "outline.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+        res = client.get(
+            "/outline", params={"workspace": str(root), "path": "outline.py"}
+        )
+        assert OutlineResponse.model_validate(res.json()).symbols[0].name == "ok"
+        assert (
+            client.get(
+                "/outline", params={"workspace": str(root), "path": "../outside.py"}
+            ).status_code
+            == 400
+        )
+        assert client.post("/stop-servers", json={"workspace": str(root)}).json() == {
+            "stopped": 0
+        }
+    repo = Path(__file__).resolve().parents[1]
+    _validate_package(repo, "kohaku-lsp-lens")
+    manifest = yaml.safe_load((repo / "kohaku.yaml").read_text(encoding="utf-8"))
+    slot = parse_ui_slot({**manifest, "path": str(repo)})
+    assert slot is not None and not slot.error
+    assert {x.id for x in slot.contributions} == {
+        "preferences",
+        "stage",
+        "inspector",
+        "diag-badge",
+        "toggle-lsp-lens",
+    }
+    assert (
+        yaml.safe_load(
+            (repo / "creatures/lsp_coder/config.yaml").read_text(encoding="utf-8")
+        )["base_config"]
+        == "@kt-biome/creatures/swe"
+    )

@@ -1,0 +1,1136 @@
+/* Kohaku LSP Lens styles scoped strictly under .kll-* with --ks-* / --v2-* / --el-* / --color-* token fallbacks. */
+
+.kll-dock-bar,
+.kll-inspector,
+.kll-settings,
+.kll-graph-badge {
+  --kll-bg: var(--ks-bg, var(--v2-canvas, var(--el-bg-color-page, var(--color-bg, #fbfaf8))));
+  --kll-surface: var(--ks-surface, var(--v2-card, var(--el-bg-color, var(--color-surface, #ffffff))));
+  --kll-surface-alt: var(--ks-surface-alt, var(--v2-panel, var(--el-fill-color-light, var(--color-surface-alt, #f2eee8))));
+  --kll-float: var(--ks-float, var(--v2-float, var(--el-bg-color-overlay, var(--color-surface, #ffffff))));
+  --kll-border: var(--ks-border, var(--v2-line, var(--el-border-color, var(--color-border, #e5dfd7))));
+  --kll-border-strong: var(--ks-border-strong, var(--v2-line-strong, var(--el-border-color, var(--color-border, #cdc5ba))));
+  --kll-text: var(--ks-text, var(--el-text-color-primary, var(--color-text, #2e2a26)));
+  --kll-text-muted: var(--ks-text-muted, var(--el-text-color-secondary, var(--color-text-muted, #6c655d)));
+  --kll-text-faint: var(--ks-text-faint, var(--el-text-color-placeholder, var(--color-text-faint, #8f8880)));
+  --kll-accent: var(--ks-accent, var(--el-color-primary, var(--kt-color-iolite, #5a4fcf)));
+  --kll-accent-soft: color-mix(in srgb, var(--kll-accent) 13%, transparent);
+  --kll-hover-bg: rgba(46, 42, 38, 0.06);
+
+  --kll-ok: var(--ks-ok, var(--kt-color-aquamarine-shadow, #1b6b5a));
+  --kll-ok-accent: var(--ks-ok, var(--kt-color-aquamarine, #3f8f7e));
+  --kll-ok-bg: rgba(63, 143, 126, 0.13);
+  --kll-ok-border: rgba(63, 143, 126, 0.38);
+
+  --kll-warn: var(--ks-warn, var(--kt-color-amber-shadow, #8b5e00));
+  --kll-warn-accent: var(--ks-warn, var(--kt-color-amber, #d4920a));
+  --kll-warn-bg: rgba(212, 146, 10, 0.13);
+  --kll-warn-border: rgba(212, 146, 10, 0.42);
+
+  --kll-error: var(--ks-danger, var(--kt-color-coral-shadow, #992e2e));
+  --kll-error-accent: var(--ks-danger, var(--kt-color-coral, #d45555));
+  --kll-error-bg: rgba(212, 85, 85, 0.13);
+  --kll-error-border: rgba(212, 85, 85, 0.45);
+
+  color: var(--kll-text);
+  font-family: var(--font-sans, "Inter", system-ui, -apple-system, sans-serif);
+}
+
+html.dark .kll-dock-bar,
+html.dark .kll-inspector,
+html.dark .kll-settings,
+html.dark .kll-graph-badge {
+  --kll-accent: var(--ks-accent, var(--el-color-primary, var(--kt-color-iolite-light, #8b83db)));
+  --kll-hover-bg: rgba(255, 255, 255, 0.08);
+
+  --kll-ok: var(--ks-ok, var(--kt-color-aquamarine-light, #8ad3c3));
+  --kll-ok-accent: var(--ks-ok, #5eb8a6);
+  --kll-ok-bg: rgba(94, 184, 166, 0.16);
+  --kll-ok-border: rgba(94, 184, 166, 0.42);
+
+  --kll-warn: var(--ks-warn, var(--kt-color-amber-light, #f5cf7a));
+  --kll-warn-accent: var(--ks-warn, #e5aa2b);
+  --kll-warn-bg: rgba(229, 170, 43, 0.16);
+  --kll-warn-border: rgba(229, 170, 43, 0.45);
+
+  --kll-error: var(--ks-danger, var(--kt-color-coral-light, #f5b8b8));
+  --kll-error-accent: var(--ks-danger, #e67c7c);
+  --kll-error-bg: rgba(230, 124, 124, 0.18);
+  --kll-error-border: rgba(230, 124, 124, 0.5);
+}
+
+.kll-mono {
+  font-family: var(--font-mono, "JetBrains Mono", ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.kll-icon {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.kll-stage-anchor {
+  display: contents;
+}
+
+/* Floating session diagnostics bar */
+
+.kll-dock-bar {
+  position: fixed;
+  z-index: 2350;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 9999px;
+  border: 1px solid var(--kll-border-strong);
+  background: var(--kll-float);
+  box-shadow: 0 8px 24px rgba(24, 20, 16, 0.18);
+  user-select: none;
+  pointer-events: auto;
+  max-width: calc(100vw - 24px);
+}
+
+html[data-ks-bg-active="true"] .kll-dock-bar {
+  background: color-mix(in srgb, var(--kll-float) 84%, transparent);
+  backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
+  -webkit-backdrop-filter: blur(var(--ks-backdrop-blur, 14px)) saturate(135%);
+}
+
+.kll-dock-bar.kll-tone-error {
+  border-color: var(--kll-error-border);
+}
+
+.kll-dock-bar.kll-tone-warn {
+  border-color: var(--kll-warn-border);
+}
+
+.kll-dock-bar.is-dragging {
+  cursor: grabbing;
+  opacity: 0.94;
+}
+
+.kll-dock-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 24px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--kll-text-faint);
+  cursor: grab;
+}
+
+.kll-dock-handle:hover {
+  background: var(--kll-hover-bg);
+  color: var(--kll-text-muted);
+}
+
+.kll-dock-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--kll-text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.kll-dock-metrics:hover {
+  background: var(--kll-hover-bg);
+}
+
+.kll-dock-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  color: var(--kll-text-muted);
+}
+
+.kll-dock-cell.is-error {
+  color: var(--kll-error);
+}
+
+.kll-dock-cell.is-ok {
+  color: var(--kll-ok);
+}
+
+.kll-dock-cell.is-warn {
+  color: var(--kll-warn);
+}
+
+.kll-dock-cell.is-warm {
+  color: var(--kll-ok);
+}
+
+.kll-dock-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 2px;
+  border-left: 1px solid var(--kll-border);
+}
+
+.kll-dock-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--kll-text-muted);
+  cursor: pointer;
+}
+
+.kll-dock-icon-btn:hover {
+  background: var(--kll-hover-bg);
+  color: var(--kll-text);
+}
+
+/* Graph badge */
+
+.kll-graph-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  border: 1px solid var(--kll-border-strong);
+  background: var(--kll-surface-alt);
+  color: var(--kll-text-muted);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  line-height: 1.25;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.kll-graph-badge:hover {
+  border-color: var(--kll-accent);
+}
+
+.kll-graph-badge.kll-tone-ok {
+  color: var(--kll-ok);
+  background: var(--kll-ok-bg);
+  border-color: var(--kll-ok-border);
+}
+
+.kll-graph-badge.kll-tone-error {
+  color: var(--kll-error);
+  background: var(--kll-error-bg);
+  border-color: var(--kll-error-border);
+}
+
+/* Full-page Inspector workbench */
+
+.kll-inspector {
+  height: 100%;
+  overflow-y: auto;
+  background: var(--kll-bg);
+}
+
+.kll-inspector__inner {
+  max-width: 1220px;
+  margin: 0 auto;
+  padding: 20px 24px 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.kll-inspector__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.kll-inspector__title {
+  margin: 0;
+  font-size: var(--kt-fs-h2, 1.25rem);
+  font-weight: 600;
+}
+
+.kll-inspector__subtitle {
+  margin: 2px 0 0;
+  font-size: var(--kt-fs-body, 0.875rem);
+  color: var(--kll-text-muted);
+}
+
+.kll-header-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.kll-toolbar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 0.75rem;
+  border: 1px solid var(--kll-border);
+  background: var(--kll-surface);
+}
+
+.kll-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.kll-field__label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--kll-text-muted);
+}
+
+.kll-select,
+.kll-input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 0.5rem;
+  border: 1px solid var(--kll-border-strong);
+  background: var(--kll-bg);
+  color: var(--kll-text);
+  font-size: var(--kt-fs-caption, 0.75rem);
+  outline: none;
+  min-width: 0;
+  transition: border-color 0.15s ease;
+}
+
+.kll-select:focus,
+.kll-input:focus {
+  border-color: var(--kll-accent);
+}
+
+/* Shared buttons and pills */
+
+.kll-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 0.5rem;
+  border: 1px solid var(--kll-border-strong);
+  background: var(--kll-surface);
+  color: var(--kll-text);
+  font-size: var(--kt-fs-caption, 0.75rem);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, opacity 0.15s ease;
+}
+
+.kll-btn:hover:not(:disabled) {
+  border-color: var(--kll-accent);
+}
+
+.kll-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.kll-btn--primary {
+  background: var(--kll-accent);
+  border-color: var(--kll-accent);
+  color: #ffffff;
+}
+
+html.dark .kll-btn--primary {
+  color: #16141a;
+  font-weight: 600;
+}
+
+.kll-btn--ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--kll-text-muted);
+}
+
+.kll-btn--ghost:hover:not(:disabled) {
+  background: var(--kll-hover-bg);
+  color: var(--kll-text);
+  border-color: transparent;
+}
+
+.kll-btn--xs {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.kll-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  font-size: 10px;
+  font-weight: 600;
+  border: 1px solid var(--kll-border);
+  background: var(--kll-surface-alt);
+  color: var(--kll-text-muted);
+  white-space: nowrap;
+}
+
+.kll-pill--subtle {
+  background: var(--kll-surface-alt);
+  color: var(--kll-text-muted);
+}
+
+.kll-pill--new {
+  border-color: var(--kll-accent);
+  background: var(--kll-accent-soft);
+  color: var(--kll-accent);
+}
+
+.kll-pill.is-state-warm,
+.kll-pill.is-state-ready {
+  color: var(--kll-ok);
+  background: var(--kll-ok-bg);
+  border-color: var(--kll-ok-border);
+}
+
+.kll-pill.is-state-error,
+.kll-pill.is-sev-error {
+  color: var(--kll-error);
+  background: var(--kll-error-bg);
+  border-color: var(--kll-error-border);
+}
+
+.kll-pill.is-sev-warning {
+  color: var(--kll-warn);
+  background: var(--kll-warn-bg);
+  border-color: var(--kll-warn-border);
+}
+
+.kll-pill.is-sev-info,
+.kll-pill.is-sev-hint {
+  color: var(--kll-accent);
+  background: var(--kll-accent-soft);
+  border-color: color-mix(in srgb, var(--kll-accent) 40%, transparent);
+}
+
+.kll-error-box {
+  padding: 8px 10px;
+  border-radius: 0.5rem;
+  border: 1px solid var(--kll-error-border);
+  background: var(--kll-error-bg);
+  color: var(--kll-error);
+  font-size: var(--kt-fs-caption, 0.75rem);
+}
+
+.kll-empty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: var(--kt-fs-caption, 0.75rem);
+  color: var(--kll-text-muted);
+}
+
+/* KPI grid */
+
+.kll-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px;
+}
+
+.kll-kpi-card {
+  border-radius: 0.75rem;
+  border: 1px solid var(--kll-border);
+  background: var(--kll-surface);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.kll-kpi-card.is-error {
+  border-color: var(--kll-error-border);
+}
+
+.kll-kpi-card.is-warn {
+  border-color: var(--kll-warn-border);
+}
+
+.kll-kpi-card.is-ok {
+  border-color: var(--kll-ok-border);
+}
+
+.kll-kpi-card__label {
+  font-size: var(--kt-fs-caption, 0.75rem);
+  color: var(--kll-text-muted);
+}
+
+.kll-kpi-card__value {
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+
+.kll-kpi-card.is-error .kll-kpi-card__value {
+  color: var(--kll-error);
+}
+
+.kll-kpi-card.is-warn .kll-kpi-card__value {
+  color: var(--kll-warn);
+}
+
+.kll-kpi-card.is-ok .kll-kpi-card__value {
+  color: var(--kll-ok);
+}
+
+.kll-kpi-card__sub {
+  font-size: 11px;
+  color: var(--kll-text-muted);
+}
+
+/* Cards and toolchain matrix */
+
+.kll-card {
+  border-radius: 0.75rem;
+  border: 1px solid var(--kll-border);
+  background: var(--kll-surface);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.kll-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.kll-card__title {
+  margin: 0;
+  font-size: var(--kt-fs-title, 1rem);
+  font-weight: 600;
+}
+
+.kll-card__hint {
+  margin: 2px 0 0;
+  font-size: var(--kt-fs-caption, 0.75rem);
+  color: var(--kll-text-muted);
+}
+
+.kll-toolchain-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.kll-tool-card {
+  padding: 10px 12px;
+  border-radius: 0.625rem;
+  border: 1px solid var(--kll-border);
+  background: var(--kll-surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.kll-tool-card.is-state-missing {
+  opacity: 0.68;
+}
+
+.kll-tool-card.is-state-warm {
+  border-color: var(--kll-ok-border);
+}
+
+.kll-tool-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kll-tool-card__nameWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.kll-tool-card__name {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kll-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  background: var(--kll-text-faint);
+  flex-shrink: 0;
+}
+
+.kll-status-dot.is-state-ready {
+  background: var(--kll-ok-accent);
+}
+
+.kll-status-dot.is-state-warm {
+  background: var(--kll-ok-accent);
+  box-shadow: 0 0 0 0 rgba(63, 143, 126, 0.55);
+  animation: kll-pulse 2s infinite;
+}
+
+.kll-status-dot.is-state-error {
+  background: var(--kll-error-accent);
+}
+
+@keyframes kll-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(63, 143, 126, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(63, 143, 126, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(63, 143, 126, 0);
+  }
+}
+
+.kll-tool-card__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.kll-lang-chip {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--kll-surface);
+  border: 1px solid var(--kll-border);
+  font-size: 10px;
+  color: var(--kll-text-muted);
+}
+
+.kll-tool-card__latency {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--kll-text-muted);
+}
+
+.kll-tool-card__detail {
+  font-size: 11px;
+  color: var(--kll-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Sub-views */
+
+.kll-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 1px solid var(--kll-border);
+  padding-bottom: 10px;
+}
+
+.kll-subtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 0.5rem;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--kll-text-muted);
+  font-size: var(--kt-fs-caption, 0.75rem);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.kll-subtab:hover {
+  background: var(--kll-hover-bg);
+  color: var(--kll-text);
+}
+
+.kll-subtab.is-active {
+  background: var(--kll-accent-soft);
+  border-color: color-mix(in srgb, var(--kll-accent) 40%, transparent);
+  color: var(--kll-accent);
+  font-weight: 600;
+}
+
+.kll-subtab__badge {
+  padding: 0 5px;
+  border-radius: 9999px;
+  font-size: 10px;
+  background: var(--kll-surface-alt);
+  color: var(--kll-text-muted);
+}
+
+.kll-subview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Diagnostics console */
+
+.kll-diag-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.kll-segmented {
+  display: inline-flex;
+  border-radius: 0.5rem;
+  border: 1px solid var(--kll-border-strong);
+  overflow: hidden;
+  background: var(--kll-surface-alt);
+}
+
+.kll-segmented__btn {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--kll-text-muted);
+  font-size: var(--kt-fs-caption, 0.75rem);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.kll-segmented__btn.is-active {
+  background: var(--kll-surface);
+  color: var(--kll-accent);
+  font-weight: 600;
+}
+
+.kll-diag-search {
+  flex: 1 1 220px;
+}
+
+.kll-diag-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.kll-diag-group {
+  border-radius: 0.625rem;
+  border: 1px solid var(--kll-border);
+  background: var(--kll-bg);
+  overflow: hidden;
+}
+
+.kll-diag-group__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--kll-surface-alt);
+  border-bottom: 1px solid var(--kll-border);
+}
+
+.kll-diag-group__path {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kll-diag-group__counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.kll-diag-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.kll-diag-item {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--kll-border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.kll-diag-item:last-child {
+  border-bottom: 0;
+}
+
+.kll-diag-item__top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.kll-diag-loc {
+  font-weight: 600;
+  color: var(--kll-text);
+}
+
+.kll-diag-source {
+  color: var(--kll-text-muted);
+}
+
+.kll-diag-copy {
+  margin-left: auto;
+}
+
+.kll-diag-msg {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--kll-text);
+}
+
+.kll-diag-code {
+  margin: 0;
+  padding: 5px 8px;
+  border-radius: 0.4rem;
+  border-left: 3px solid var(--kll-border-strong);
+  background: var(--kll-surface-alt);
+  font-size: 11px;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.kll-diag-item.is-sev-error .kll-diag-code {
+  border-left-color: var(--kll-error-accent);
+}
+
+.kll-diag-item.is-sev-warning .kll-diag-code {
+  border-left-color: var(--kll-warn-accent);
+}
+
+/* Symbol Outline viewer */
+
+.kll-outline-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.kll-outline-input {
+  flex: 1 1 260px;
+}
+
+.kll-quick-files {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.kll-quick-files__label {
+  font-size: 11px;
+  color: var(--kll-text-muted);
+}
+
+.kll-quick-chip {
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--kll-border);
+  background: var(--kll-surface-alt);
+  color: var(--kll-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.kll-quick-chip:hover,
+.kll-quick-chip.is-active {
+  border-color: var(--kll-accent);
+  color: var(--kll-accent);
+  background: var(--kll-accent-soft);
+}
+
+.kll-outline-panel {
+  border-radius: 0.625rem;
+  border: 1px solid var(--kll-border);
+  background: var(--kll-bg);
+  overflow: hidden;
+}
+
+.kll-outline-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 11px;
+  background: var(--kll-surface-alt);
+  border-bottom: 1px solid var(--kll-border);
+}
+
+.kll-outline-meta__right {
+  color: var(--kll-text-muted);
+}
+
+.kll-outline-tree {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.kll-outline-node {
+  padding-left: calc(var(--kll-depth, 0) * 16px);
+}
+
+.kll-outline-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 3px 4px;
+  border-radius: 0.35rem;
+}
+
+.kll-outline-row:hover {
+  background: var(--kll-hover-bg);
+}
+
+.kll-outline-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--kll-text-muted);
+  cursor: pointer;
+}
+
+.kll-outline-spacer {
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+}
+
+.kll-kind-pill {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  background: var(--kll-accent-soft);
+  color: var(--kll-accent);
+}
+
+.kll-kind-pill.is-kind-class,
+.kll-kind-pill.is-kind-struct,
+.kll-kind-pill.is-kind-interface {
+  background: var(--kll-warn-bg);
+  color: var(--kll-warn);
+}
+
+.kll-kind-pill.is-kind-function,
+.kll-kind-pill.is-kind-method {
+  background: var(--kll-ok-bg);
+  color: var(--kll-ok);
+}
+
+.kll-outline-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.kll-outline-span {
+  font-size: 10px;
+  color: var(--kll-text-muted);
+}
+
+.kll-decorator-chip {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  background: var(--kll-surface-alt);
+  border: 1px solid var(--kll-border);
+  color: var(--kll-text-muted);
+}
+
+.kll-outline-sig {
+  margin-left: 24px;
+  font-size: 11px;
+  color: var(--kll-text-muted);
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+.kll-outline-doc {
+  margin-left: 24px;
+  font-size: 11px;
+  color: var(--kll-text-faint);
+}
+
+.kll-outline-children {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 2px;
+}
+
+/* Recent auto-checks table */
+
+.kll-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.kll-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--kt-fs-caption, 0.75rem);
+}
+
+.kll-table th,
+.kll-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--kll-border);
+  vertical-align: middle;
+}
+
+.kll-table th {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--kll-text-muted);
+  white-space: nowrap;
+}
+
+.kll-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.kll-table tbody tr:hover td {
+  background: var(--kll-hover-bg);
+}
+
+.kll-table .is-num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.kll-cell-path {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kll-delta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+/* Settings section */
+
+.kll-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.kll-settings__num {
+  width: 110px;
+  text-align: right;
+}
+
+.kll-settings__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.kll-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 10px 0 4px;
+  border-radius: 9999px;
+  border: 1px solid var(--kll-border-strong);
+  background: var(--kll-surface-alt);
+  color: var(--kll-text-muted);
+  font-size: var(--kt-fs-caption, 0.75rem);
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.kll-toggle__thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: var(--kll-text-faint);
+  transition: background-color 0.15s ease;
+}
+
+.kll-toggle.is-on {
+  border-color: var(--kll-ok-border);
+  background: var(--kll-ok-bg);
+  color: var(--kll-ok);
+}
+
+.kll-toggle.is-on .kll-toggle__thumb {
+  background: var(--kll-ok-accent);
+}
+
+@media (max-width: 767px) {
+  .kll-inspector__inner {
+    padding: 12px 12px 24px;
+  }
+
+  .kll-dock-bar {
+    gap: 2px;
+    padding: 3px 5px;
+  }
+
+  .kll-dock-metrics {
+    gap: 6px;
+    padding: 2px 4px;
+  }
+}
