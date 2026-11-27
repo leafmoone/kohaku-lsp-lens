@@ -4,7 +4,7 @@ from pathlib import Path
 
 from kohakuterrarium.utils.logging import get_logger
 
-from .lsp_client import SERVERS, LspError, LspPool
+from .lsp_client import SERVERS, LspError, LspPool, project_root
 from .models import NavigationArgs, OutlineResponse, SymbolNode
 from .runners import LANG, binary, files, within
 
@@ -153,6 +153,18 @@ def lsp_symbols(rows: list[dict], parent: str, lines: list[str]) -> list[SymbolN
     return result
 
 
+def symbol_server(
+    root: Path, path: Path | None, language: str
+) -> tuple[str | None, str | None]:
+    server = SERVERS.get(language)
+    if server is None:
+        return None, None
+    cwd = project_root(root, path, language) if path is not None else root
+    if language == "rust" and not (cwd / "Cargo.toml").is_file():
+        return server, None
+    return server, binary(root, server) or binary(cwd, server)
+
+
 async def outline(
     pool: LspPool, root: Path, filename: str, timeout: float
 ) -> OutlineResponse:
@@ -160,8 +172,7 @@ async def outline(
     text = path.read_text(encoding="utf-8-sig")
     lines = text.splitlines()
     language = LANG.get(path.suffix.lower(), "text")
-    server = SERVERS.get(language)
-    exe = binary(root, server) if server else None
+    server, exe = symbol_server(root, path, language)
     if language == "python":
         nodes = python_symbols(text)
         engine = "python-ast"
@@ -351,8 +362,7 @@ async def navigation(
     path = within(root, args.path) if args.path else None
     text = path.read_text(encoding="utf-8-sig") if path else ""
     language = LANG.get(path.suffix.lower(), "text") if path else "python"
-    server = SERVERS.get(language)
-    exe = binary(root, server) if server else None
+    server, exe = symbol_server(root, path, language)
     if args.action == "workspace_symbol":
         name = args.query or ""
         method = "workspace/symbol"

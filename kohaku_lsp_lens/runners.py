@@ -5,16 +5,19 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 
 import yaml
 
-from .lsp_client import SERVERS, LspError, LspPool, command
+from .lsp_client import SERVERS, LspError, LspPool, command, project_root
 from .models import DiagnosticItem, Severity, ToolchainItem
 
 LANG = {
@@ -43,7 +46,17 @@ SKIP = {
     "dist",
     "build",
     "__pycache__",
+    ".ruff_cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".tox",
+    ".kt",
 }
+NODE_MODULE_ERRORS = (
+    "Unexpected token 'export'",
+    "Cannot use import statement outside a module",
+    "Failed to load the ES module",
+)
 BUILTINS = {"python": "python-ast", "json": "json", "yaml": "yaml", "toml": "toml"}
 CLI = {
     "ruff": ["python"],
@@ -66,17 +79,64 @@ def within(root: Path, value: str) -> Path:
     return path
 
 
-def files(root: Path, languages: set[str]) -> list[Path]:
-    found = []
+def git_files(root: Path) -> list[Path] | None:
+    git = shutil.which("git")
+    if git is None:
+        return None
+    argv = [git, "-C", str(root)]
+    try:
+        worktree = subprocess.run(
+            [*argv, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            check=False,
+            timeout=5,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except FileNotFoundError:
+        return None
+    if (
+        worktree.returncode != 0
+        and b"not a git repository" not in worktree.stderr.lower()
+    ):
+        raise OSError("Could not determine the Git workspace")
+    if worktree.stdout.strip() != b"true":
+        return None
+    listed = subprocess.run(
+        [*argv, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    if listed.returncode != 0:
+        raise OSError("Could not enumerate workspace files with Git")
+    return [root / os.fsdecode(name) for name in listed.stdout.split(b"\0") if name]
+
+
+def walked_files(root: Path) -> Iterator[Path]:
     for directory, folders, names in os.walk(root):
         folders[:] = sorted(n for n in folders if n not in SKIP)
         for name in sorted(names):
-            path = Path(directory, name)
-            if LANG.get(
-                path.suffix.lower()
-            ) in languages and path.resolve().is_relative_to(root):
-                found.append(path.resolve())
-    return found
+            yield Path(directory, name)
+
+
+def files(root: Path, languages: set[str]) -> list[Path]:
+    root = root.resolve()
+    found: set[Path] = set()
+    tracked = git_files(root)
+    candidates: Iterable[Path] = tracked if tracked is not None else walked_files(root)
+    for candidate in candidates:
+        if LANG.get(candidate.suffix.lower()) not in languages or SKIP.intersection(
+            candidate.relative_to(root).parts[:-1]
+        ):
+            continue
+        path = candidate.resolve()
+        if (
+            path.is_relative_to(root)
+            and not SKIP.intersection(path.relative_to(root).parts[:-1])
+            and path.is_file()
+        ):
+            found.add(path)
+    return sorted(found)
 
 
 def binary(root: Path, name: str) -> str | None:
@@ -210,12 +270,27 @@ class Check:
 
 
 async def run(
-    root: Path, argv: list[str], timeout: float, env: dict[str, str] | None
+    root: Path,
+    argv: list[str],
+    timeout: float,
+    env: dict[str, str] | None,
+    stdin: bytes | None,
 ) -> tuple[int, str]:
-    # File-backed diagnostics avoid waiting on a descendant's inherited output pipe.
-    with tempfile.TemporaryFile() as output:
+    # File-backed I/O avoids waiting on inherited subprocess pipes.
+    with ExitStack() as stack:
+        output = stack.enter_context(tempfile.TemporaryFile())
+        source = None
+        if stdin is not None:
+            source = stack.enter_context(tempfile.TemporaryFile())
+            source.write(stdin)
+            source.seek(0)
         p = await asyncio.create_subprocess_exec(
-            *argv, cwd=root, env=env, stdout=output, stderr=asyncio.subprocess.STDOUT
+            *argv,
+            cwd=root,
+            env=env,
+            stdin=source,
+            stdout=output,
+            stderr=asyncio.subprocess.STDOUT,
         )
         try:
             async with asyncio.timeout(timeout):
@@ -242,7 +317,7 @@ def eslint_config(root: Path) -> bool:
 
 
 def parse_cli(
-    root: Path, path: Path, text: str, name: str, output: str
+    root: Path, path: Path, text: str, name: str, output: str, cwd: Path
 ) -> list[DiagnosticItem]:
     def make(
         line: int, col: int, end: int, ec: int, level: Severity, code: str, msg: str
@@ -298,12 +373,36 @@ def parse_cli(
         ]
     if name == "node":
         lines = output.splitlines()
-        location = re.search(r":(\d+)$", lines[0]) if lines else None
-        error = next((x for x in lines if x.startswith("SyntaxError:")), None)
-        if not location or not error:
+        error_at = next(
+            (i for i, line in enumerate(lines) if line.startswith("SyntaxError:")),
+            len(lines),
+        )
+        location = next(
+            (
+                (i, match)
+                for i in range(error_at - 1, -1, -1)
+                if (
+                    match := re.fullmatch(
+                        r"(?:\[eval\]|\[stdin\]|<stdin>|.+\.m?[jc]s):(\d+)(?::(\d+))?",
+                        lines[i],
+                    )
+                )
+            ),
+            None,
+        )
+        if location is None or error_at == len(lines):
             raise ValueError(output.strip() or "No Node syntax result")
-        line = int(location[1])
-        col = lines[2].index("^") + 1 if len(lines) > 2 and "^" in lines[2] else 1
+        header_at, match = location
+        line = int(match[1])
+        caret = lines[header_at + 2] if header_at + 2 < error_at else ""
+        col = (
+            int(match[2])
+            if match[2]
+            else caret.index("^") + 1
+            if re.fullmatch(r"[ \t]*\^+\s*", caret)
+            else 1
+        )
+        error = lines[error_at]
         return [
             make(
                 line,
@@ -351,7 +450,7 @@ def parse_cli(
                 continue
             x = row["message"]
             for s in x["spans"]:
-                if s["is_primary"] and (root / s["file_name"]).resolve() == path:
+                if s["is_primary"] and (cwd / s["file_name"]).resolve() == path:
                     result.append(
                         make(
                             s["line_start"],
@@ -371,7 +470,7 @@ def parse_cli(
     )
     result = []
     for match in re.finditer(pattern, output, re.MULTILINE):
-        if (root / match[1]).resolve() == path:
+        if (cwd / match[1]).resolve() == path:
             line, col = int(match[2]), int(match[3])
             result.append(
                 make(
@@ -412,6 +511,7 @@ async def cli_output(
                 ),
                 timeout,
                 env,
+                None,
             )
     else:
         argv = (
@@ -419,7 +519,7 @@ async def cli_output(
             if name == "ruff" and exe == sys.executable
             else command(exe, args[name])
         )
-        code, out = await run(root, argv, timeout, None)
+        code, out = await run(root, argv, timeout, None, None)
     return code, out
 
 
@@ -430,17 +530,36 @@ async def cli(
     name: str,
     exe: str,
     timeout: float,
-    project_runs: dict[str, tuple[int, str]],
+    project_runs: dict[tuple[Path, str], tuple[int, str]],
 ) -> list[DiagnosticItem]:
+    cwd = project_root(root, path, "rust") if name == "cargo" else root
+    cache_key = (cwd, name)
     if name in {"cargo", "tsc", "vue-tsc", "go"}:
-        if name not in project_runs:
-            project_runs[name] = await cli_output(root, path, name, exe, timeout)
-        code, out = project_runs[name]
+        if cache_key not in project_runs:
+            project_runs[cache_key] = await cli_output(cwd, path, name, exe, timeout)
+        code, out = project_runs[cache_key]
     else:
-        code, out = await cli_output(root, path, name, exe, timeout)
+        started = perf_counter()
+        code, out = await cli_output(cwd, path, name, exe, timeout)
+        if (
+            name == "node"
+            and code
+            and path.suffix.lower() == ".js"
+            and any(error in out for error in NODE_MODULE_ERRORS)
+        ):
+            remaining = timeout - (perf_counter() - started)
+            if remaining <= 0:
+                raise TimeoutError
+            code, out = await run(
+                cwd,
+                command(exe, ["--check", "--input-type=module"]),
+                remaining,
+                None,
+                text.encode("utf-8"),
+            )
     if code == 0 and (name == "node" or not out.strip()):
         return []
-    result = parse_cli(root, path, text, name, out)
+    result = parse_cli(root, path, text, name, out, cwd)
     elsewhere = name in {"tsc", "vue-tsc", "go", "cargo"} and bool(
         re.search(r'\(\d+,\d+\):|:\d+:\d+:|"reason":"compiler-message"', out)
     )
@@ -467,7 +586,7 @@ async def check_in_scan(
     path: Path,
     timeout: float,
     full: bool,
-    project_runs: dict[str, tuple[int, str]],
+    project_runs: dict[tuple[Path, str], tuple[int, str]],
 ) -> Check:
     start = perf_counter()
     language = LANG.get(path.suffix.lower())
@@ -484,15 +603,19 @@ async def check_in_scan(
         diagnostics = syntax(root, path, language, text)
     if not diagnostics:
         server = SERVERS.get(language)
-        lsp = binary(root, server) if server else None
+        cwd = project_root(root, path, language)
+        has_manifest = language != "rust" or (cwd / "Cargo.toml").is_file()
+        lsp = (
+            (binary(root, server) or binary(cwd, server))
+            if server and has_manifest
+            else None
+        )
         names = {
             "python": ["ruff"] + ([] if lsp else ["pyright"]),
             "javascript": ["node", "biome", "oxlint", "eslint"],
             "typescript": ["biome", "oxlint"] + ([] if lsp else ["tsc"]),
             "vue": [] if lsp else ["vue-tsc"],
-            "rust": ["cargo"]
-            if full and not lsp and (root / "Cargo.toml").is_file()
-            else [],
+            "rust": ["cargo"] if full and not lsp and has_manifest else [],
             "go": [] if lsp else ["go"],
         }.get(language, [])
         if path.suffix == ".jsx" and "node" in names:
@@ -525,7 +648,11 @@ async def check_in_scan(
         if lsp and server:
             jobs.append(task(server, lsp, True))
         if not jobs and not runners:
-            failures[language] = "No supported diagnostic runner is installed"
+            failures[language] = (
+                "No Cargo.toml found inside the workspace"
+                if not has_manifest
+                else "No supported diagnostic runner is installed"
+            )
         for name, rows, error in await asyncio.gather(*jobs):
             runners.append(name)
             diagnostics.extend(rows)
@@ -535,7 +662,7 @@ async def check_in_scan(
             language == "rust"
             and full
             and server in failures
-            and (root / "Cargo.toml").is_file()
+            and has_manifest
             and (cargo := executable(root, "cargo"))
         ):
             name, rows, error = await task("cargo", cargo, False)
@@ -572,11 +699,12 @@ def toolchain(
         active = next(
             (
                 c
-                for (r, l), c in pool.clients.items()
-                if r == root and l in languages and c.binary == exe
+                for key, c in pool.clients.items()
+                if root in pool.owners.get(key, ()) and SERVERS.get(key[1]) == name
             ),
             None,
         )
+        exe = active.binary if active else exe
         err = failures.get(name)
         enabled = name != "eslint" or eslint_config(root)
         rows.append(

@@ -68,6 +68,19 @@ class LspError(RuntimeError):
     pass
 
 
+def project_root(workspace_root: Path, path: Path, language: str) -> Path:
+    if language != "rust":
+        return workspace_root
+    directory = path.parent
+    while directory.is_relative_to(workspace_root):
+        if (directory / "Cargo.toml").is_file():
+            return directory
+        if directory == workspace_root:
+            break
+        directory = directory.parent
+    return workspace_root
+
+
 class LspClient:
     def __init__(self, root: Path, binary: str):
         self.root, self.binary = root, binary
@@ -270,10 +283,14 @@ class LspClient:
         self.process = None
 
 
+type PoolKey = tuple[Path, str] | tuple[Path, str, str]
+
+
 class LspPool:
     def __init__(self) -> None:
-        self.clients: dict[tuple[Path, str], LspClient] = {}
+        self.clients: dict[PoolKey, LspClient] = {}
         self.stopping: set[Path | None] = set()
+        self.owners: dict[PoolKey, set[Path]] = {}
 
     async def call(
         self,
@@ -286,17 +303,26 @@ class LspPool:
         text: str,
         params: dict,
     ) -> Any:
-        key = root, language
-        if None in self.stopping or root in self.stopping:
+        workspace = root
+        if language == "rust":
+            if path is not None:
+                root = project_root(workspace, path, language)
+            if not (root / "Cargo.toml").is_file():
+                raise LspError("No Cargo.toml found inside the workspace")
+        key: PoolKey = (
+            (root, language, binary) if language == "rust" else (root, language)
+        )
+        if None in self.stopping or workspace in self.stopping:
             raise LspError("Language servers are stopping for this workspace")
         if key not in self.clients:
             self.clients[key] = LspClient(root, binary)
+        self.owners.setdefault(key, set()).add(workspace)
         client = self.clients[key]
         async with asyncio.timeout(timeout):
             async with client.lock:
                 if (
                     None in self.stopping
-                    or root in self.stopping
+                    or workspace in self.stopping
                     or self.clients.get(key) is not client
                 ):
                     raise LspError(
@@ -308,7 +334,7 @@ class LspPool:
 
     async def _call_client(
         self,
-        key: tuple[Path, str],
+        key: PoolKey,
         client: LspClient,
         operation: str,
         path: Path | None,
@@ -317,6 +343,7 @@ class LspPool:
     ) -> Any:
         if client.idle is not None:
             client.idle.cancel()
+            client.idle = None
         try:
             await client.start()
             if operation == "diagnostics" and path is not None:
@@ -330,20 +357,34 @@ class LspPool:
         except (ValueError, LspError, OSError, asyncio.CancelledError):
             await client.close()
             self.clients.pop(key)
+            self.owners.pop(key, None)
             raise
         finally:
             if self.clients.get(key) is client:
                 loop = asyncio.get_running_loop()
-                client.idle = loop.call_later(
-                    300, lambda: loop.create_task(self._expire(key, client))
+                idle = loop.call_later(
+                    300,
+                    lambda: loop.create_task(self._expire(key, client, False, idle)),
                 )
+                client.idle = idle
 
-    async def _expire(self, key: tuple[Path, str], client: LspClient) -> bool:
+    async def _expire(
+        self,
+        key: PoolKey,
+        client: LspClient,
+        only_unowned: bool,
+        idle: asyncio.TimerHandle | None,
+    ) -> bool:
         async with client.lock:
-            if self.clients.get(key) is not client:
+            if (
+                self.clients.get(key) is not client
+                or (only_unowned and self.owners[key])
+                or (idle is not None and client.idle is not idle)
+            ):
                 return False
             await client.close()
             self.clients.pop(key)
+            self.owners.pop(key, None)
             return True
 
     async def stop_workspace(self, root: Path) -> int:
@@ -357,14 +398,21 @@ class LspPool:
             return 0
         self.stopping.add(root)
         try:
-            targets = [
-                (key, client)
-                for key, client in self.clients.items()
-                if root is None or key[0] == root
-            ]
+            targets = []
+            for key, client in self.clients.items():
+                owners = self.owners[key]
+                if root is None:
+                    targets.append((key, client))
+                elif root in owners:
+                    owners.remove(root)
+                    if not owners:
+                        targets.append((key, client))
             return sum(
                 await asyncio.gather(
-                    *(self._expire(key, client) for key, client in targets)
+                    *(
+                        self._expire(key, client, root is not None, None)
+                        for key, client in targets
+                    )
                 )
             )
         finally:

@@ -29,13 +29,35 @@ def schema(node: dict) -> dict:
     out = {
         k: v
         for k, v in node.items()
-        if k in {"type", "enum", "required", "description"}
+        if k
+        in {
+            "type",
+            "enum",
+            "required",
+            "description",
+            "minimum",
+            "additionalProperties",
+        }
     }
     if "items" in node:
         out["items"] = schema(node["items"])
     if "properties" in node:
         out["properties"] = {k: schema(v) for k, v in node["properties"].items()}
+        out.setdefault("required", [])
     return out
+
+
+def tool_args(name: str, args: dict) -> dict:
+    values = {k: v for k, v in args.items() if k != "_tool_call_id"}
+    if values.keys() == {"content"} and isinstance(values["content"], str):
+        content = values["content"].strip()
+        if content.startswith("{"):
+            return json.loads(content)
+        if name == "lsp_outline":
+            return {"path": content}
+        if name == "lsp_diagnostics":
+            return {"paths": [content]} if content else {}
+    return values
 
 
 class LensTool(BaseTool):
@@ -57,9 +79,12 @@ class LensTool(BaseTool):
     def execution_mode(self) -> ExecutionMode:
         return ExecutionMode.DIRECT
 
+    def get_parameters_schema(self) -> dict:
+        return schema(ARGS[self._name].model_json_schema())
+
     @property
     def parameters(self) -> dict:
-        return schema(ARGS[self._name].model_json_schema())
+        return self.get_parameters_schema()
 
     def to_schema(self) -> ToolSchema:
         return ToolSchema(
@@ -76,12 +101,30 @@ class LensTool(BaseTool):
         timeout = settings.timeout_ms / 1000
         if not settings.enabled:
             return ToolResult(error="LSP Lens is disabled")
-        data = ARGS[self._name].model_validate(
-            {k: v for k, v in args.items() if k != "_tool_call_id"}
-        )
+        data = ARGS[self._name].model_validate(tool_args(self._name, args))
         if isinstance(data, DiagnosticsArgs):
             result = await BROKER.scan(root, data.paths, data.severity, timeout)
-            output = result.model_dump_json()
+            rows = result.diagnostics
+            if len(rows) > 80:
+                top = sorted(
+                    rows,
+                    key=lambda d: (not d.is_new, d.severity != "error", d.path, d.line),
+                )[:80]
+                output = json.dumps(
+                    result.model_dump(mode="json", exclude={"diagnostics"})
+                    | {
+                        "diagnostics": [d.model_dump(mode="json") for d in top],
+                        "total_returned": len(top),
+                        "omitted_diagnostics": len(rows) - len(top),
+                        "incomplete_checks": sum(
+                            d.code == "check-incomplete" for d in rows
+                        ),
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            else:
+                output = result.model_dump_json()
         elif isinstance(data, ReadArgs):
             output = await read_symbol(
                 BROKER.pool, root, data.path, data.symbol, timeout

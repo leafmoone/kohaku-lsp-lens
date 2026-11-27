@@ -277,7 +277,7 @@ class Broker:
         )
         rows = []
         runners = set()
-        project_runs: dict[str, tuple[int, str]] = {}
+        project_runs: dict[tuple[Path, str], tuple[int, str]] = {}
         for path in candidates:
             check = await check_in_scan(
                 self.pool, root, path, timeout, not paths, project_runs
