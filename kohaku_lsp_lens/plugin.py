@@ -70,7 +70,9 @@ def render(d: DiagnosticItem) -> str:
 
 class LspLensPlugin(BasePlugin):
     name = "lsp_lens"
-    description = "Automatic edit-time diagnostics, commit guard, and lean symbol navigation."
+    description = (
+        "Automatic edit-time diagnostics, commit guard, and lean symbol navigation."
+    )
     doc_prefix = "lsp"
 
     def __init__(self, **options):
@@ -81,6 +83,9 @@ class LspLensPlugin(BasePlugin):
         self.context: PluginContext | None = None
         self.binding: Binding | None = None
         self.pending: dict[object, tuple[Binding, Path, Check]] = {}
+        self._disabled_root: Path | None = None
+        self._disable_cleanup: asyncio.Task[None] | None = None
+        self._lifecycle = 0
 
     def refresh_options(self) -> None:
         self.overrides = dict(self.options)
@@ -137,29 +142,71 @@ class LspLensPlugin(BasePlugin):
             or f"local:{id(host or self)}"
         )
         new = Binding(root, session, c.agent_name)
-        if new != self.binding:
-            if self.binding is not None:
-                await BROKER.unregister(self, self.binding)
-            BROKER.register(self, new)
-            self.binding = new
-        return new
+        previous = self.binding
+        if new == previous:
+            return previous
+        BROKER.register(self, new)
+        self.binding = new
+        if previous is not None and previous.root != new.root:
+            await BROKER.unregister(self, previous)
+        return new if self.binding is new else None
+
+    async def _finish_disable(self) -> None:
+        cleanup = self._disable_cleanup
+        if cleanup is not None:
+            await asyncio.shield(cleanup)
+            if self._disable_cleanup is cleanup:
+                self._disable_cleanup = None
+        root, self._disabled_root = self._disabled_root, None
+        if root is not None:
+            await BROKER.stop_unowned_workspace(root)
 
     async def on_load(self, context: PluginContext) -> None:
+        lifecycle = self._lifecycle
+        await self._finish_disable()
+        if self._lifecycle != lifecycle:
+            return
         self.context = context
         await self._bind(None)
 
     async def on_agent_start(self) -> None:
         await self._bind(None)
 
-    async def on_agent_stop(self) -> None:
-        if self.binding is not None:
-            await BROKER.unregister(self, self.binding)
-            self.binding = None
+    def _release_binding(self) -> Path | None:
+        binding, self.binding = self.binding, None
         self.pending.clear()
+        return (
+            binding.root
+            if binding is not None and BROKER.detach(self, binding)
+            else None
+        )
+
+    def on_disable(self) -> None:
+        self._lifecycle += 1
+        self.context = None
+        root = self._release_binding()
+        if root is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # A synchronous caller can unregister immediately and defer subprocess cleanup.
+            self._disabled_root = root
+        else:
+            self._disable_cleanup = loop.create_task(
+                BROKER.stop_unowned_workspace(root)
+            )
+
+    async def on_agent_stop(self) -> None:
+        root = self._release_binding()
+        if root is not None:
+            await BROKER.stop_unowned_workspace(root)
+        await self._finish_disable()
 
     async def on_unload(self) -> None:
-        await self.on_agent_stop()
+        self._lifecycle += 1
         self.context = None
+        await self.on_agent_stop()
 
     def _settings(self) -> LensSettings:
         base = BROKER.settings()
@@ -207,7 +254,8 @@ class LspLensPlugin(BasePlugin):
             )
         except (OSError, UnicodeError) as exc:
             before = Check([], [], {"input": str(exc)}, 0.0)
-        self.pending[key] = (binding, path, before)
+        if self.binding is binding:
+            self.pending[key] = (binding, path, before)
         return None
 
     async def post_tool_execute(
@@ -219,6 +267,8 @@ class LspLensPlugin(BasePlugin):
         if pending is None or not result.success:
             return None
         binding, path, before = pending
+        if self.binding is not binding:
+            return None
         settings = self._settings()
         if not settings.enabled or not settings.auto_diagnostics:
             return None
@@ -228,6 +278,8 @@ class LspLensPlugin(BasePlugin):
             )
         except (OSError, UnicodeError) as exc:
             after = Check([], [], {"input": str(exc)}, 0.0)
+        if self.binding is not binding:
+            return None
         delta = BROKER.record(binding, kwargs["tool_name"], path, before, after)
         e = delta.event
         parts = []

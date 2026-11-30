@@ -85,6 +85,7 @@ class LspClient:
     def __init__(self, root: Path, binary: str):
         self.root, self.binary = root, binary
         self.process: asyncio.subprocess.Process | None = None
+        self.transport: asyncio.SubprocessTransport | None = None
         self.reader: asyncio.Task | None = None
         self.seq = 0
         self.pending: dict[int, asyncio.Future] = {}
@@ -98,15 +99,21 @@ class LspClient:
     async def start(self) -> None:
         if self.process is not None:
             return
-        self.process = await asyncio.create_subprocess_exec(
-            *command(
-                self.binary, ["--stdio"] if "server" in Path(self.binary).stem else []
-            ),
+        loop = asyncio.get_running_loop()
+        program, *args = command(
+            self.binary, ["--stdio"] if "server" in Path(self.binary).stem else []
+        )
+        transport, protocol = await loop.subprocess_exec(
+            lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=65536, loop=loop),
+            program,
+            *args,
             cwd=self.root,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
+        self.transport = transport
+        self.process = asyncio.subprocess.Process(transport, protocol, loop)
         self.reader = asyncio.create_task(self._read())
         await self.request(
             "initialize",
@@ -211,6 +218,16 @@ class LspClient:
 
     async def update(self, path: Path, language: str, text: str) -> tuple[str, int]:
         uri = path.as_uri()
+        if language == "python":
+            # Lens reads from disk, not unsaved buffers. Retain one overlay so
+            # Pyright does not mix types from disk with stale open dependencies.
+            for previous in tuple(self.documents):
+                if previous != uri:
+                    self.documents.pop(previous)
+                    self.diagnostics.pop(uri_key(previous), None)
+                    await self.notify(
+                        "textDocument/didClose", {"textDocument": {"uri": previous}}
+                    )
         old = self.documents.get(uri)
         if old and old[1] == text:
             return uri, old[0]
@@ -275,12 +292,15 @@ class LspClient:
                     await self.notify("exit", {})
                     await process.wait()
         # Close inherited stdio handles even if a server helper still has them open.
-        process._transport.close()
+        transport = self.transport
+        assert transport is not None
+        transport.close()
         await process.wait()
         if self.reader is not None:
             self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)
         self.process = None
+        self.transport = None
 
 
 type PoolKey = tuple[Path, str] | tuple[Path, str, str]

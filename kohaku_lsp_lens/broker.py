@@ -79,6 +79,7 @@ class Workspace:
     members: dict[object, Binding] = field(default_factory=dict)
     diagnostics: dict[str, list[DiagnosticItem]] = field(default_factory=dict)
     file_checks: dict[str, tuple[FileStamp, Check]] = field(default_factory=dict)
+    binding_epoch: int = 0
     introduced: dict[tuple[str, str], list[DiagnosticItem]] = field(
         default_factory=dict
     )
@@ -148,11 +149,21 @@ class Broker:
         self.workspace(binding.root).members[owner] = binding
         self.recent = binding.root
 
-    async def unregister(self, owner: object, binding: Binding) -> None:
+    def detach(self, owner: object, binding: Binding) -> bool:
         ws = self.workspace(binding.root)
-        ws.members.pop(owner, None)
-        if not ws.members:
-            await self.pool.stop_workspace(binding.root)
+        if ws.members.get(owner) is not binding:
+            return False
+        del ws.members[owner]
+        ws.binding_epoch += 1
+        return not ws.members
+
+    async def stop_unowned_workspace(self, root: Path) -> None:
+        if not self.workspace(root).members:
+            await self.pool.stop_workspace(root)
+
+    async def unregister(self, owner: object, binding: Binding) -> None:
+        if self.detach(owner, binding):
+            await self.stop_unowned_workspace(binding.root)
 
     def blockers(self, binding: Binding) -> list[DiagnosticItem]:
         return [
@@ -212,9 +223,12 @@ class Broker:
 
     async def check(self, root: Path, path: Path, timeout: float, full: bool) -> Check:
         stamp = file_stamp(path)
-        self.workspace(root).file_checks.pop(path.relative_to(root).as_posix(), None)
+        ws = self.workspace(root)
+        epoch = ws.binding_epoch
+        ws.file_checks.pop(path.relative_to(root).as_posix(), None)
         check = await check_file(self.pool, root, path, timeout, full)
-        self._remember_check(root, path, stamp, check)
+        if ws.binding_epoch == epoch:
+            self._remember_check(root, path, stamp, check)
         return check
 
     async def baseline_or_check(self, root: Path, path: Path, timeout: float) -> Check:

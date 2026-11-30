@@ -93,8 +93,9 @@ class LensTool(BaseTool):
             parameters=self.parameters,
         )
 
-    async def _execute(self, args: dict, *, context: ToolContext | None) -> ToolResult:
-        if context is None:
+    async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
+        context = kwargs.get("context")
+        if not isinstance(context, ToolContext):
             return ToolResult(error="LSP Lens requires an agent workspace")
         root = context.working_dir.resolve()
         settings = BROKER.settings()

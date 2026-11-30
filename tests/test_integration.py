@@ -136,7 +136,11 @@ def test_kt_hooks_real(tmp_path, monkeypatch):
             return await wrap(args, context=ctx)
 
         try:
-            assert {t.to_schema().name for t in plugin.contribute_tools()} == {
+            schema_names = set()
+            for tool in plugin.contribute_tools():
+                assert isinstance(tool, LensTool)
+                schema_names.add(tool.to_schema().name)
+            assert schema_names == {
                 "lsp_diagnostics",
                 "lsp_outline",
                 "lsp_read_symbol",
@@ -213,7 +217,7 @@ def test_symbols(tmp_path, monkeypatch):
             )
             for path, span in [("one.py", (2, 5)), ("two.js", (2, 4))]:
                 tree = await LensTool("lsp_outline").execute({"path": path}, ctx)
-                assert tree.success, tree
+                assert tree.success and isinstance(tree.output, str), tree
                 symbol = json.loads(tree.output)["symbols"][0]["children"][0]
                 assert (
                     symbol["qualname"] == "A.render"
