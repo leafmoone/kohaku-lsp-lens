@@ -1,12 +1,14 @@
 import ast
+import asyncio
 import re
 from pathlib import Path
 
 from kohakuterrarium.utils.logging import get_logger
 
+from .broker import BROKER, Binding
 from .lsp_client import SERVERS, LspError, LspPool, project_root
 from .models import NavigationArgs, OutlineResponse, SymbolNode
-from .runners import LANG, binary, files, within
+from .runners import LANG, binary, files, resolve_target, within
 
 logger = get_logger(__name__)
 
@@ -165,10 +167,26 @@ def symbol_server(
     return server, binary(root, server) or binary(cwd, server)
 
 
+def query_target(scope: Binding | Path, filename: str | None) -> tuple[Binding, Path]:
+    if isinstance(scope, Binding):
+        return scope, within(scope.root, filename) if filename else scope.root
+    project, path = resolve_target(scope, filename)
+    return Binding(project, "", ""), path
+
+
 async def outline(
-    pool: LspPool, root: Path, filename: str, timeout: float
+    pool: LspPool, root: Binding | Path, filename: str, timeout: float
 ) -> OutlineResponse:
-    path = within(root, filename)
+    binding, path = query_target(root, filename)
+    with BROKER.observe(binding, "lsp_outline", path) as engines:
+        tree = await _outline(pool, binding.root, path, timeout)
+        engines.add(tree.source_engine)
+        return tree
+
+
+async def _outline(
+    pool: LspPool, root: Path, path: Path, timeout: float
+) -> OutlineResponse:
     text = path.read_text(encoding="utf-8-sig")
     lines = text.splitlines()
     language = LANG.get(path.suffix.lower(), "text")
@@ -208,9 +226,16 @@ async def outline(
 
 
 async def read_symbol(
-    pool: LspPool, root: Path, filename: str, symbol: str, timeout: float
+    pool: LspPool, root: Path | Binding, filename: str, symbol: str, timeout: float
 ) -> str:
-    result = await outline(pool, root, filename, timeout)
+    binding, path = query_target(root, filename)
+    with BROKER.observe(binding, "lsp_read_symbol", path) as engines:
+        tree = await _outline(pool, binding.root, path, timeout)
+        engines.add(tree.source_engine)
+        return _symbol_text(binding.root, tree, symbol)
+
+
+def _symbol_text(root: Path, result: OutlineResponse, symbol: str) -> str:
     nodes = flatten(result.symbols)
     matches = [s for s in nodes if s.qualname == symbol] or [
         s for s in nodes if s.name == symbol
@@ -357,9 +382,22 @@ def local_navigation(
 
 
 async def navigation(
-    pool: LspPool, root: Path, args: NavigationArgs, timeout: float
+    pool: LspPool, root: Path | Binding, args: NavigationArgs, timeout: float
 ) -> dict:
-    path = within(root, args.path) if args.path else None
+    binding, path = query_target(root, args.path)
+    with BROKER.observe(binding, "lsp_navigation", path) as engines:
+        result = await _navigation(
+            pool, binding.root, args, path if args.path else None, timeout
+        )
+        engines.add(str(result["source_engine"]))
+        return result
+
+
+async def _navigation(
+    pool: LspPool, root: Path, args: NavigationArgs, path: Path | None, timeout: float
+) -> dict:
+    if path is not None and path.is_dir() and args.action == "workspace_symbol":
+        path = None
     text = path.read_text(encoding="utf-8-sig") if path else ""
     language = LANG.get(path.suffix.lower(), "text") if path else "python"
     server, exe = symbol_server(root, path, language)
@@ -397,10 +435,11 @@ async def navigation(
             data = await pool.call(
                 root, language, exe, timeout, method, path, text, params
             )
-            return {"source_engine": server, "results": data}
+            if data or args.action != "workspace_symbol":
+                return {"source_engine": server, "results": data}
         except (LspError, OSError, TimeoutError) as exc:
             failure = f"{server}: {exc or type(exc).__name__}"
     if not name and args.action != "workspace_symbol":
         raise ValueError("No identifier at that position")
-    result = local_navigation(root, args, path, language, name)
+    result = await asyncio.to_thread(local_navigation, root, args, path, language, name)
     return {**result, "lsp_error": failure} if failure else result

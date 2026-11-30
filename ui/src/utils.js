@@ -3,6 +3,8 @@
  * for kohaku-lsp-lens. All parameters are declared explicitly with no defaults.
  */
 
+export const ALL_WORKSPACES_VALUE = "__all__"
+
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
   auto_diagnostics: true,
@@ -125,16 +127,76 @@ export function findWorkspaceForSession(workspaces, sessionId) {
   return null
 }
 
+export function isAllWorkspaces(workspace) {
+  return String(workspace || "").trim() === ALL_WORKSPACES_VALUE
+}
+
+export function classifyEventTool(toolName) {
+  const name = String(toolName || "").trim().toLowerCase()
+  if (name === "lsp_diagnostics") return "lsp-diag"
+  if (name === "lsp_outline") return "lsp-outline"
+  if (name === "lsp_read_symbol") return "lsp-read"
+  if (name === "lsp_navigation") return "lsp-nav"
+  if (name.startsWith("lsp_")) return "lsp-other"
+  if (name === "write" || name === "multi_edit" || name === "edit" || name === "patch") {
+    return "edit"
+  }
+  return "other"
+}
+
+function normalizePathForCompare(rawPath) {
+  return String(rawPath || "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .toLowerCase()
+}
+
+export function resolveWorkspaceForFilePath(filePath, workspaces, fallbackWorkspace) {
+  const normalizedFile = normalizePathForCompare(filePath)
+  const list = Array.isArray(workspaces) ? workspaces : []
+  let bestWorkspace = ""
+  let bestLen = -1
+  if (normalizedFile) {
+    for (const item of list) {
+      const ws =
+        typeof item === "string"
+          ? item.trim()
+          : item && typeof item.workspace === "string"
+            ? item.workspace.trim()
+            : ""
+      if (!ws) continue
+      const normWs = normalizePathForCompare(ws)
+      if (
+        normWs &&
+        (normalizedFile === normWs || normalizedFile.startsWith(`${normWs}/`)) &&
+        normWs.length > bestLen
+      ) {
+        bestWorkspace = ws
+        bestLen = normWs.length
+      }
+    }
+  }
+  if (bestWorkspace) return bestWorkspace
+  const fb = String(fallbackWorkspace || "").trim()
+  if (fb && !isAllWorkspaces(fb)) return fb
+  for (const item of list) {
+    const ws =
+      typeof item === "string"
+        ? item.trim()
+        : item && typeof item.workspace === "string"
+          ? item.workspace.trim()
+          : ""
+    if (ws) return ws
+  }
+  return ""
+}
+
 export function summarizeWorkspaceMetrics(status, preferredWorkspace) {
   const workspaces = status && Array.isArray(status.workspaces) ? status.workspaces : []
   const preferred = String(preferredWorkspace || "").trim()
-  const activeWs =
-    (preferred && workspaces.find((w) => w && w.workspace === preferred)) ||
-    (status && status.active_workspace
-      ? workspaces.find((w) => w && w.workspace === status.active_workspace)
-      : null) ||
-    workspaces[0] ||
-    null
+  const activeField =
+    status && typeof status.active_workspace === "string" ? status.active_workspace.trim() : ""
 
   const diagnostics = status && Array.isArray(status.diagnostics) ? status.diagnostics : []
   const diagErrors = diagnostics.filter((d) => d && d.severity === "error").length
@@ -150,9 +212,83 @@ export function summarizeWorkspaceMetrics(status, preferredWorkspace) {
       ? events[0].duration_ms
       : null
 
+  const aggregateRequested =
+    isAllWorkspaces(preferred) ||
+    (!preferred && (isAllWorkspaces(activeField) || workspaces.length > 1))
+
+  if (aggregateRequested) {
+    let errorCount = 0
+    let warningCount = 0
+    let caughtTotal = 0
+    let fixedTotal = 0
+    let checkedTotal = 0
+    let lastCheckedAt = null
+    let countedWorkspaces = 0
+
+    for (const item of workspaces) {
+      if (!item || typeof item !== "object") continue
+      countedWorkspaces += 1
+      if (typeof item.error_count === "number" && Number.isFinite(item.error_count)) {
+        errorCount += item.error_count
+      }
+      if (typeof item.warning_count === "number" && Number.isFinite(item.warning_count)) {
+        warningCount += item.warning_count
+      }
+      if (
+        typeof item.caught_errors_total === "number" &&
+        Number.isFinite(item.caught_errors_total)
+      ) {
+        caughtTotal += item.caught_errors_total
+      }
+      if (
+        typeof item.fixed_errors_total === "number" &&
+        Number.isFinite(item.fixed_errors_total)
+      ) {
+        fixedTotal += item.fixed_errors_total
+      }
+      if (
+        typeof item.checked_edits_total === "number" &&
+        Number.isFinite(item.checked_edits_total)
+      ) {
+        checkedTotal += item.checked_edits_total
+      }
+      if (
+        typeof item.last_checked_at === "number" &&
+        Number.isFinite(item.last_checked_at)
+      ) {
+        if (lastCheckedAt === null || item.last_checked_at > lastCheckedAt) {
+          lastCheckedAt = item.last_checked_at
+        }
+      }
+    }
+
+    return {
+      workspace: ALL_WORKSPACES_VALUE,
+      isGlobal: true,
+      workspaceCount: countedWorkspaces,
+      errorCount: countedWorkspaces > 0 ? errorCount : diagErrors,
+      warningCount: countedWorkspaces > 0 ? warningCount : diagWarnings,
+      caughtTotal,
+      fixedTotal,
+      checkedTotal,
+      lastCheckedAt,
+      latestLatencyMs: latestEventLatency,
+    }
+  }
+
+  const activeWs =
+    (preferred && workspaces.find((w) => w && w.workspace === preferred)) ||
+    (activeField && !isAllWorkspaces(activeField)
+      ? workspaces.find((w) => w && w.workspace === activeField)
+      : null) ||
+    workspaces[0] ||
+    null
+
   if (activeWs) {
     return {
       workspace: activeWs.workspace || "",
+      isGlobal: false,
+      workspaceCount: workspaces.length,
       errorCount:
         typeof activeWs.error_count === "number" && Number.isFinite(activeWs.error_count)
           ? activeWs.error_count
@@ -183,7 +319,9 @@ export function summarizeWorkspaceMetrics(status, preferredWorkspace) {
   }
 
   return {
-    workspace: (status && status.active_workspace) || "",
+    workspace: activeField,
+    isGlobal: isAllWorkspaces(activeField),
+    workspaceCount: workspaces.length,
     errorCount: diagErrors,
     warningCount: diagWarnings,
     caughtTotal: 0,

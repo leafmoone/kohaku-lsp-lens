@@ -10,20 +10,23 @@ from kohakuterrarium.modules.plugin.base import (
 )
 from kohakuterrarium.modules.tool.base import BaseTool, ToolContext, ToolResult
 
+from .access import agent_target, edit_target, host_checks_allowed
 from .broker import BROKER, Binding, incomplete
 from .models import DiagnosticItem, LensSettings
-from .runners import LANG, Check, within
+from .runners import LANG, Check, resolve_target
 from .tools import DOCS, LensTool
 
 
-def commits(command: str) -> bool:
+def commit_directories(command: str) -> list[list[str]]:
+    """Return the ordered -C operands of each literal Git commit command."""
     try:
         lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
         lex.whitespace = " \t\r"
         lex.whitespace_split = True
         words = list(lex)
     except ValueError:
-        return False
+        return []
+    targets = []
     head = True
     index = 0
     while index < len(words):
@@ -41,8 +44,13 @@ def commits(command: str) -> bool:
         head = False
         if word.replace("\\", "/").rsplit("/", 1)[-1].lower() not in {"git", "git.exe"}:
             continue
+        directories = []
         while index < len(words) and words[index].startswith("-"):
             flag = words[index]
+            if flag == "-C" and index + 1 < len(words):
+                directories.append(words[index + 1])
+            elif flag.startswith("-C") and len(flag) > 2:
+                directories.append(flag[2:])
             index += (
                 2
                 if flag
@@ -57,8 +65,16 @@ def commits(command: str) -> bool:
                 else 1
             )
         if index < len(words) and words[index] == "commit":
-            return True
-    return False
+            targets.append(directories)
+    return targets
+
+
+def commits(command: str) -> bool:
+    return bool(commit_directories(command))
+
+
+def git_workspace(root: Path) -> Path:
+    return next((p for p in (root, *root.parents) if (p / ".git").exists()), root)
 
 
 def render(d: DiagnosticItem) -> str:
@@ -82,9 +98,10 @@ class LspLensPlugin(BasePlugin):
         self.overrides = dict(cleaned)
         self.context: PluginContext | None = None
         self.binding: Binding | None = None
-        self.pending: dict[object, tuple[Binding, Path, Check]] = {}
-        self._disabled_root: Path | None = None
-        self._disable_cleanup: asyncio.Task[None] | None = None
+        self.pending: dict[object, tuple[Binding, Path, Check] | str] = {}
+        self.bindings: set[Binding] = set()
+        self._disabled_roots: set[Path] = set()
+        self._cleanups: set[asyncio.Task[None]] = set()
         self._lifecycle = 0
 
     def refresh_options(self) -> None:
@@ -113,7 +130,10 @@ class LspLensPlugin(BasePlugin):
         }
 
     def contribute_tools(self) -> list[BaseTool]:
-        return [LensTool(name) for name in DOCS]
+        tools = [LensTool(name) for name in DOCS]
+        for tool in tools:
+            tool.bind_project = self._attach
+        return list(tools)
 
     def doc_topics(self, context: PluginContext | None) -> list[str]:
         return list(DOCS)
@@ -123,43 +143,52 @@ class LspLensPlugin(BasePlugin):
 
     def get_prompt_content(self, context: PluginContext) -> str:
         return (
-            "LSP Lens can report diagnostics introduced by write or multi_edit. Fix STOP errors before committing. "
-            "Use lsp_outline followed by lsp_read_symbol to inspect just the code you need."
+            "LSP Lens is active globally across all local directories and repositories. "
+            "Before reading large code files (>150 lines), call lsp_outline(path) and lsp_read_symbol(path, symbol) "
+            "to inspect exact symbols with minimal tokens. After editing or before finishing a task, call "
+            "lsp_diagnostics(paths=[...]) on the target file or repository root. Fix STOP errors before committing."
         )
 
-    async def _bind(self, tool_context: ToolContext | None) -> Binding | None:
+    def _attach(self, root: Path, tool_context: ToolContext | None) -> Binding:
         if self.context is None:
-            return None
+            raise ValueError("LSP Lens is not active")
         c = self.context
         host = c.host_agent
-        root = (
-            tool_context.working_dir if tool_context is not None else c.working_dir
-        ).resolve()
         session = str(
-            getattr(getattr(host, "session_store", None), "session_id", "")
-            or getattr(getattr(tool_context, "session", None), "session_id", "")
+            getattr(getattr(tool_context, "session", None), "session_id", "")
+            or getattr(
+                getattr(getattr(tool_context, "agent", None), "session_store", None),
+                "session_id",
+                "",
+            )
+            or getattr(getattr(host, "session_store", None), "session_id", "")
             or c.session_id
             or f"local:{id(host or self)}"
         )
-        new = Binding(root, session, c.agent_name)
-        previous = self.binding
-        if new == previous:
-            return previous
-        BROKER.register(self, new)
-        self.binding = new
-        if previous is not None and previous.root != new.root:
-            await BROKER.unregister(self, previous)
-        return new if self.binding is new else None
+        binding = BROKER.register(
+            self,
+            Binding(
+                root, session, tool_context.agent_name if tool_context else c.agent_name
+            ),
+        )
+        self.bindings.add(binding)
+        return binding
+
+    def _bind(self, ctx: ToolContext | None) -> Binding | None:
+        if self.context is None:
+            return None
+        self.binding = self._attach(
+            (ctx.working_dir if ctx else self.context.working_dir).resolve(), ctx
+        )
+        return self.binding
 
     async def _finish_disable(self) -> None:
-        cleanup = self._disable_cleanup
-        if cleanup is not None:
-            await asyncio.shield(cleanup)
-            if self._disable_cleanup is cleanup:
-                self._disable_cleanup = None
-        root, self._disabled_root = self._disabled_root, None
-        if root is not None:
-            await BROKER.stop_unowned_workspace(root)
+        pending = set(self._cleanups)
+        if pending:
+            await asyncio.shield(asyncio.gather(*pending))
+            self._cleanups.difference_update(pending)
+        roots, self._disabled_roots = self._disabled_roots, set()
+        await asyncio.gather(*(BROKER.stop_unowned_workspace(root) for root in roots))
 
     async def on_load(self, context: PluginContext) -> None:
         lifecycle = self._lifecycle
@@ -167,40 +196,36 @@ class LspLensPlugin(BasePlugin):
         if self._lifecycle != lifecycle:
             return
         self.context = context
-        await self._bind(None)
+        self._bind(None)
 
     async def on_agent_start(self) -> None:
-        await self._bind(None)
+        self._bind(None)
 
-    def _release_binding(self) -> Path | None:
-        binding, self.binding = self.binding, None
+    def _release_bindings(self) -> set[Path]:
+        self.binding = None
         self.pending.clear()
-        return (
-            binding.root
-            if binding is not None and BROKER.detach(self, binding)
-            else None
-        )
+        roots = {b.root for b in self.bindings if BROKER.detach(self, b)}
+        self.bindings.clear()
+        return roots
 
     def on_disable(self) -> None:
         self._lifecycle += 1
         self.context = None
-        root = self._release_binding()
-        if root is None:
+        roots = self._release_bindings()
+        if not roots:
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             # A synchronous caller can unregister immediately and defer subprocess cleanup.
-            self._disabled_root = root
+            self._disabled_roots.update(roots)
         else:
-            self._disable_cleanup = loop.create_task(
-                BROKER.stop_unowned_workspace(root)
+            self._cleanups.update(
+                loop.create_task(BROKER.stop_unowned_workspace(root)) for root in roots
             )
 
     async def on_agent_stop(self) -> None:
-        root = self._release_binding()
-        if root is not None:
-            await BROKER.stop_unowned_workspace(root)
+        self._disabled_roots.update(self._release_bindings())
         await self._finish_disable()
 
     async def on_unload(self) -> None:
@@ -223,38 +248,94 @@ class LspLensPlugin(BasePlugin):
         settings = self._settings()
         if not settings.enabled:
             return None
-        binding = await self._bind(kwargs.get("context"))
+        ctx = kwargs.get("context")
+        if not host_checks_allowed(ctx):
+            value = args.get("path")
+            if (
+                self.context is not None
+                and settings.auto_diagnostics
+                and tool in {"write", "multi_edit"}
+                and isinstance(value, str)
+                and Path(value).suffix.lower() in LANG
+            ):
+                self.pending[kwargs.get("job_id") or asyncio.current_task()] = (
+                    "Host diagnostics are unavailable in this confined context."
+                )
+            return None
+        binding = self._bind(ctx)
         if binding is None:
             return None
         if tool == "bash":
-            if (
-                settings.commit_guard
-                and isinstance(args.get("command"), str)
-                and commits(args["command"])
-                and (rows := BROKER.blockers(binding))
-            ):
+            if not settings.commit_guard or not isinstance(args.get("command"), str):
+                return None
+            guard = getattr(ctx, "path_guard", None)
+            candidates = {
+                b
+                for b in self.bindings
+                if b.session == binding.session
+                and (
+                    not guard
+                    or guard.mode != "block"
+                    or b.root.is_relative_to(Path(guard.cwd))
+                )
+            }
+            selected: set[Binding] = set()
+            for directories in commit_directories(args["command"]):
+                if not directories:
+                    selected.update(candidates)
+                    continue
+                target = binding.root
+                for value in directories:
+                    target = target / Path(value).expanduser()
+                if (
+                    guard
+                    and guard.mode == "block"
+                    and not target.resolve().is_relative_to(Path(guard.cwd).resolve())
+                ):
+                    continue
+                if not target.is_dir():
+                    if any("$" in value or "`" in value for value in directories):
+                        selected.update(candidates)
+                    continue
+                project, _ = resolve_target(binding.root, str(target))
+                repo = git_workspace(project)
+                selected.update(b for b in candidates if git_workspace(b.root) == repo)
+                explicit = Binding(project, binding.session, binding.agent)
+                if explicit not in selected and BROKER.blockers(explicit):
+                    try:
+                        agent_target(binding.root, str(project), ctx)
+                    except PermissionError:
+                        continue
+                    selected.add(explicit)
+            messages = [
+                f"{b.root}: {render(d)}"
+                for b in sorted(selected, key=lambda b: str(b.root))
+                for d in BROKER.blockers(b)
+            ]
+            if messages:
                 raise PluginBlockError(
                     "🔴 STOP — fix LSP Lens errors introduced by this session before committing:\n"
-                    + "\n".join(map(render, rows[: settings.max_blockers]))
+                    + "\n".join(messages[: settings.max_blockers])
                 )
             return None
         value = args.get("path")
         key = kwargs.get("job_id") or asyncio.current_task()
         if not settings.auto_diagnostics or not isinstance(value, str):
             return None
-        try:
-            path = within(binding.root, value)
-        except ValueError:
-            return None  # The host owns write authorization; Lens analyzes its own workspace only.
-        if path.suffix.lower() not in LANG:
+        if Path(value).suffix.lower() not in LANG:
             return None
+        target = edit_target(binding.root, value, ctx)
+        if target is None:
+            return None
+        root, path = target
+        binding = self._attach(root, ctx)
         try:
             before = await BROKER.baseline_or_check(
                 binding.root, path, settings.timeout_ms / 1000
             )
         except (OSError, UnicodeError) as exc:
             before = Check([], [], {"input": str(exc)}, 0.0)
-        if self.binding is binding:
+        if BROKER.attached(self, binding):
             self.pending[key] = (binding, path, before)
         return None
 
@@ -266,19 +347,49 @@ class LspLensPlugin(BasePlugin):
         pending = self.pending.pop(kwargs.get("job_id") or asyncio.current_task(), None)
         if pending is None or not result.success:
             return None
+        ctx = kwargs.get("context")
+        if isinstance(pending, str) or not host_checks_allowed(ctx):
+            reason = (
+                pending
+                if isinstance(pending, str)
+                else "Host authorization changed during the edit."
+            )
+            note = "\n\n[LSP Lens] Check incomplete: " + reason
+            return ToolResult(
+                output=result.output + note
+                if isinstance(result.output, str)
+                else [*result.output, TextPart(text=note)],
+                exit_code=result.exit_code,
+                error=result.error,
+                metadata={
+                    **result.metadata,
+                    "lsp_lens": {"outcome": "incomplete", "failures": {"host": reason}},
+                },
+            )
         binding, path, before = pending
-        if self.binding is not binding:
+        if not BROKER.attached(self, binding):
             return None
         settings = self._settings()
         if not settings.enabled or not settings.auto_diagnostics:
             return None
+        # Creating a manifest can change the project's root during the write itself.
         try:
+            try:
+                project, resolved = agent_target(
+                    ctx.working_dir if ctx else binding.root, str(path), ctx
+                )
+            except PermissionError:
+                return None
+            if resolved != path:
+                raise OSError("File target changed during the edit; retry diagnostics")
+            if project != binding.root:
+                binding = self._attach(project, ctx)
             after = await BROKER.check(
                 binding.root, path, settings.timeout_ms / 1000, False
             )
         except (OSError, UnicodeError) as exc:
             after = Check([], [], {"input": str(exc)}, 0.0)
-        if self.binding is not binding:
+        if not BROKER.attached(self, binding):
             return None
         delta = BROKER.record(binding, kwargs["tool_name"], path, before, after)
         e = delta.event

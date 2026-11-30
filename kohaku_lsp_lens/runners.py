@@ -72,6 +72,45 @@ CLI = {
 }
 
 
+PROJECT_MARKERS = (
+    ".git",
+    "kohaku.yaml",
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    ".sln",
+    "tsconfig.json",
+)
+
+
+def infer_project_root(target: Path, fallback_root: Path) -> Path:
+    resolved = target.resolve()
+    fallback = fallback_root.resolve()
+    return infer_under(resolved, fallback, None)
+
+
+def infer_under(resolved: Path, fallback: Path, ceiling: Path | None) -> Path:
+    start = resolved if resolved.is_dir() else resolved.parent
+    for directory in (start, *start.parents):
+        if any((directory / marker).exists() for marker in PROJECT_MARKERS) or any(
+            p.is_file() for p in directory.glob("*.sln")
+        ):
+            return directory
+        if directory == ceiling:
+            break
+    return fallback if resolved.is_relative_to(fallback) else start
+
+
+def resolve_target(default_root: Path, value: str | None) -> tuple[Path, Path]:
+    if value is None:
+        root = default_root.resolve()
+        return root, root
+    raw = Path(value).expanduser()
+    target = (default_root / raw).resolve()
+    return infer_project_root(target, default_root), target
+
+
 def within(root: Path, value: str) -> Path:
     path = (root / value).resolve()
     if not path.is_relative_to(root):

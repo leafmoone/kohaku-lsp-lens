@@ -15,7 +15,7 @@ from kohakuterrarium.modules.plugin.manager.manager import PluginManager
 from kohakuterrarium.modules.tool.base import ToolContext
 from kohakuterrarium.packages.manifest import _validate_package
 from kohakuterrarium.packages.slots.ui import parse_ui_slot
-from kohakuterrarium.utils.file.guard import FileReadState
+from kohakuterrarium.utils.file.guard import FileReadState, PathBoundaryGuard
 
 from kohaku_lsp_lens.broker import BROKER
 from kohaku_lsp_lens.lsp_client import LspPool, uri_path
@@ -168,6 +168,32 @@ def test_kt_hooks_real(tmp_path, monkeypatch):
             ws = BROKER.status(root).workspaces
             stats = next(w for w in ws if w.workspace == str(root))
             assert stats.caught_errors_total == stats.fixed_errors_total == 1
+
+            # Guard.cwd is authoritative, even when ToolContext.working_dir differs.
+            boundary = tmp_path / "other"
+            boundary.mkdir()
+            ctx.path_guard = PathBoundaryGuard(boundary, mode="warn")
+            args = {"path": "main.py", "edits": [{"old": "= 4", "new": "= 5"}]}
+            peek = await LensTool("lsp_outline").execute({"path": "main.py"}, ctx)
+            assert peek.success and not ctx.path_guard._warned_paths
+            first = await call(MultiEditTool(), args)
+            assert not first.success and "Warning:" in str(first.error)
+            assert BROKER.workspace(root).checked == stats.checked_edits_total + 1
+            assert (root / "main.py").read_text(encoding="utf-8") == "answer: int = 4\n"
+            retry = await call(MultiEditTool(), args)
+            assert retry.success and retry.metadata["lsp_lens"]["outcome"] == "ok"
+            assert BROKER.workspace(root).checked == stats.checked_edits_total + 2
+
+            ctx.path_guard = PathBoundaryGuard(boundary, mode="block")
+            blocked = await call(
+                WriteTool(), {"path": "main.py", "content": "unexpected"}
+            )
+            assert not blocked.success and "Access denied" in str(blocked.error)
+            assert "lsp_lens" not in blocked.metadata
+            assert not (
+                await LensTool("lsp_outline").execute({"path": "main.py"}, ctx)
+            ).success
+            assert (root / "main.py").read_text(encoding="utf-8") == "answer: int = 5\n"
             # Reach the actual Git executable without creating a commit.
             assert (
                 await call(bash, {"command": "git commit -h"})
@@ -279,7 +305,7 @@ def test_routes_and_manifest(tmp_path, monkeypatch):
             client.get(
                 "/outline", params={"workspace": str(root), "path": "../outside.py"}
             ).status_code
-            == 400
+            == 404
         )
         assert client.post("/stop-servers", json={"workspace": str(root)}).json() == {
             "stopped": 0

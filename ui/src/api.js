@@ -8,7 +8,14 @@
 
 import { effectScope, reactive, watch } from "vue"
 
-import { DEFAULT_SETTINGS, extractApiError, normalizeSettings } from "./utils.js"
+import {
+  ALL_WORKSPACES_VALUE,
+  DEFAULT_SETTINGS,
+  extractApiError,
+  isAllWorkspaces,
+  normalizeSettings,
+  resolveWorkspaceForFilePath,
+} from "./utils.js"
 
 const ACTIVE_POLL_MS = 3000
 const IDLE_POLL_MS = 10000
@@ -25,7 +32,7 @@ export function createLspLensStore(kt) {
     settings: { ...DEFAULT_SETTINGS },
     settingsSaving: false,
     settingsError: "",
-    selectedWorkspace: "",
+    selectedWorkspace: ALL_WORKSPACES_VALUE,
     manualWorkspace: "",
     inspectorActive: false,
     dockHiddenOverride: false,
@@ -54,10 +61,23 @@ export function createLspLensStore(kt) {
   function resolveEffectiveWorkspace() {
     if (state.manualWorkspace.trim()) return state.manualWorkspace.trim()
     if (state.selectedWorkspace.trim()) return state.selectedWorkspace.trim()
-    if (state.status && typeof state.status.active_workspace === "string") {
-      return state.status.active_workspace
-    }
-    return ""
+    return ALL_WORKSPACES_VALUE
+  }
+
+  function resolveConcreteWorkspace(explicitWorkspace, filePath) {
+    const candidate = String(explicitWorkspace || "").trim()
+    if (candidate && !isAllWorkspaces(candidate)) return candidate
+    const manual = state.manualWorkspace.trim()
+    if (manual && !isAllWorkspaces(manual)) return manual
+    const selected = state.selectedWorkspace.trim()
+    if (selected && !isAllWorkspaces(selected)) return selected
+    const workspaces =
+      state.status && Array.isArray(state.status.workspaces) ? state.status.workspaces : []
+    const activeField =
+      state.status && typeof state.status.active_workspace === "string"
+        ? state.status.active_workspace.trim()
+        : ""
+    return resolveWorkspaceForFilePath(filePath, workspaces, activeField)
   }
 
   function isDocumentHidden() {
@@ -115,12 +135,17 @@ export function createLspLensStore(kt) {
     const params = {}
     const sid =
       typeof sessionOverride === "string" ? sessionOverride.trim() : state.work.sessionId.trim()
-    const ws =
+    const rawWs =
       typeof workspaceOverride === "string"
         ? workspaceOverride.trim()
         : state.manualWorkspace.trim() || state.selectedWorkspace.trim()
-    if (sid) params.session_id = sid
-    if (ws) params.workspace = ws
+    const ws = rawWs || ALL_WORKSPACES_VALUE
+    if (ws === ALL_WORKSPACES_VALUE) {
+      params.workspace = ALL_WORKSPACES_VALUE
+    } else {
+      if (sid) params.session_id = sid
+      params.workspace = ws
+    }
 
     try {
       const resp = await kt.api.get("/status", { params })
@@ -131,11 +156,6 @@ export function createLspLensStore(kt) {
       if (data && data.settings && typeof data.settings === "object") {
         const normalized = normalizeSettings(data.settings)
         Object.assign(state.settings, normalized)
-      }
-      if (data && typeof data.active_workspace === "string" && data.active_workspace) {
-        if (!state.selectedWorkspace && !state.manualWorkspace) {
-          state.selectedWorkspace = data.active_workspace
-        }
       }
       return data
     } catch (err) {
@@ -182,9 +202,12 @@ export function createLspLensStore(kt) {
     if (disposed || !kt || !kt.api) return null
     state.scanLoading = true
     state.scanError = ""
+    const rawWs = String(workspace || "").trim()
+    const cleanPath = String(targetPath || "").trim()
+    const scanWs = rawWs && !isAllWorkspaces(rawWs) ? rawWs : resolveConcreteWorkspace("", cleanPath)
     const payload = {
-      workspace: workspace && workspace.trim() ? workspace.trim() : null,
-      path: targetPath && targetPath.trim() ? targetPath.trim() : null,
+      workspace: scanWs || null,
+      path: cleanPath || null,
       severity: severity === "error" || severity === "warning" ? severity : "all",
     }
     try {
@@ -192,7 +215,7 @@ export function createLspLensStore(kt) {
       if (disposed) return null
       const data = resp && resp.data ? resp.data : null
       state.scanResult = data
-      await fetchStatus(null, data && data.workspace ? data.workspace : payload.workspace)
+      await fetchStatus(null, null)
       return data
     } catch (err) {
       if (!disposed) {
@@ -208,8 +231,8 @@ export function createLspLensStore(kt) {
 
   async function fetchOutline(workspace, filePath) {
     if (disposed || !kt || !kt.api) return null
-    const ws = String(workspace || "").trim()
     const pathStr = String(filePath || "").trim()
+    const ws = resolveConcreteWorkspace(workspace, pathStr)
     if (!ws || !pathStr) {
       state.outlineError = "Workspace and file path are required."
       return null
@@ -241,8 +264,9 @@ export function createLspLensStore(kt) {
     if (disposed || !kt || !kt.api) return null
     state.stoppingServers = true
     try {
+      const rawWs = String(workspace || "").trim()
       const payload = {
-        workspace: workspace && workspace.trim() ? workspace.trim() : null,
+        workspace: rawWs && !isAllWorkspaces(rawWs) ? rawWs : null,
       }
       const resp = await kt.api.post("/stop-servers", payload)
       if (disposed) return null
@@ -257,7 +281,8 @@ export function createLspLensStore(kt) {
   }
 
   function setSelectedWorkspace(ws) {
-    state.selectedWorkspace = String(ws || "").trim()
+    const cleaned = String(ws || "").trim()
+    state.selectedWorkspace = cleaned || ALL_WORKSPACES_VALUE
     state.manualWorkspace = ""
     void fetchStatus(null, state.selectedWorkspace)
   }
@@ -285,7 +310,7 @@ export function createLspLensStore(kt) {
     if (kt && typeof kt.openTab === "function") {
       kt.openTab("inspector")
     }
-    void fetchStatus(null, workspace || null)
+    void fetchStatus(null, state.manualWorkspace.trim() || state.selectedWorkspace)
   }
 
   function toggleDockBar() {
@@ -379,6 +404,7 @@ export function createLspLensStore(kt) {
     kt,
     state,
     resolveEffectiveWorkspace,
+    resolveConcreteWorkspace,
     fetchStatus,
     updateSettings,
     runScan,

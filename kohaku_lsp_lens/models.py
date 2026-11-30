@@ -58,7 +58,11 @@ class ToolchainItem(Model):
     detail: str
 
 
+Outcome = Literal["ok", "incomplete", "failed"]
+
+
 class EditCheckEvent(Model):
+    outcome: Outcome = "ok"
     timestamp: float
     session_id: str
     agent_name: str

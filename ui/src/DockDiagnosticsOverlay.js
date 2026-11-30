@@ -13,6 +13,7 @@ import { useGraphNode, useLocale, useWorkContext } from "@kohakuterrarium/ui-sdk
 import { getLspLensStore } from "./api.js"
 import { syncSettingsHostLabels, translateLensText } from "./i18n.js"
 import {
+  ALL_WORKSPACES_VALUE,
   findWorkspaceForSession,
   formatLatencyMs,
   summarizeToolchain,
@@ -131,6 +132,13 @@ function iconShieldCheck() {
   )
 }
 
+function iconActivity() {
+  return buildSvgIcon(
+    [{ tag: "polyline", attrs: { points: "22 12 18 12 15 21 9 3 6 12 2 12" } }],
+    "kll-icon",
+  )
+}
+
 function iconZap() {
   return buildSvgIcon(
     [{ tag: "polygon", attrs: { points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" } }],
@@ -214,8 +222,20 @@ export const DockDiagnosticsOverlay = defineComponent({
 
     const metrics = computed(() => {
       const status = store ? store.state.status : null
-      const preferred = store ? store.resolveEffectiveWorkspace() : ""
+      const preferred = store ? store.resolveEffectiveWorkspace() : ALL_WORKSPACES_VALUE
       return summarizeWorkspaceMetrics(status, preferred)
+    })
+
+    const dockSummaryTooltip = computed(() => {
+      const m = metrics.value
+      const base = tr("dock.openInspector", null)
+      if (m.checkedTotal > 0) {
+        return `${base} · ${tr("dock.checkedTooltip", {
+          checked: m.checkedTotal,
+          workspaces: m.workspaceCount || 1,
+        })}`
+      }
+      return base
     })
 
     const toolchainSummary = computed(() =>
@@ -370,9 +390,10 @@ export const DockDiagnosticsOverlay = defineComponent({
                     {
                       type: "button",
                       class: "kll-dock-metrics",
-                      title: tr("dock.openInspector", null),
+                      title: dockSummaryTooltip.value,
                       "data-testid": "kll-dock-open-inspector",
-                      onClick: () => store && store.openInspector(metrics.value.workspace || null),
+                      onClick: () =>
+                        store && store.openInspector(metrics.value.workspace || ALL_WORKSPACES_VALUE),
                     },
                     [
                       h(
@@ -382,7 +403,15 @@ export const DockDiagnosticsOverlay = defineComponent({
                             "kll-dock-cell",
                             metrics.value.errorCount > 0 ? "is-error" : "is-ok",
                           ],
-                          title: `${tr("dock.errors", null)}: ${metrics.value.errorCount}`,
+                          title:
+                            metrics.value.errorCount === 0 &&
+                            metrics.value.warningCount === 0 &&
+                            metrics.value.checkedTotal > 0
+                              ? `${tr("dock.errors", null)}: 0 · ${tr("dock.checkedTooltip", {
+                                  checked: metrics.value.checkedTotal,
+                                  workspaces: metrics.value.workspaceCount || 1,
+                                })}`
+                              : `${tr("dock.errors", null)}: ${metrics.value.errorCount}`,
                           "data-testid": "kll-dock-errors",
                         },
                         [
@@ -409,7 +438,10 @@ export const DockDiagnosticsOverlay = defineComponent({
                         "span",
                         {
                           class: "kll-dock-cell",
-                          title: `${tr("dock.caughtFixed", null)}: ${metrics.value.caughtTotal} / ${metrics.value.fixedTotal}`,
+                          title: `${tr("dock.caughtFixed", null)}: ${metrics.value.caughtTotal} / ${metrics.value.fixedTotal} · ${tr("dock.checkedTooltip", {
+                            checked: metrics.value.checkedTotal,
+                            workspaces: metrics.value.workspaceCount || 1,
+                          })}`,
                           "data-testid": "kll-dock-caught-fixed",
                         },
                         [
@@ -421,6 +453,27 @@ export const DockDiagnosticsOverlay = defineComponent({
                           ),
                         ],
                       ),
+                      metrics.value.checkedTotal > 0
+                        ? h(
+                            "span",
+                            {
+                              class: "kll-dock-cell is-checked",
+                              title: tr("dock.checkedTooltip", {
+                                checked: metrics.value.checkedTotal,
+                                workspaces: metrics.value.workspaceCount || 1,
+                              }),
+                              "data-testid": "kll-dock-checked",
+                            },
+                            [
+                              iconActivity(),
+                              h(
+                                "span",
+                                { class: "kll-mono" },
+                                tr("dock.checkedShort", { count: metrics.value.checkedTotal }),
+                              ),
+                            ],
+                          )
+                        : null,
                       h(
                         "span",
                         {
@@ -492,11 +545,12 @@ export const DiagGraphBadge = defineComponent({
       const sid = node.value && node.value.sessionId ? String(node.value.sessionId) : ""
       const matched = findWorkspaceForSession(store.state.status.workspaces, sid)
       if (matched) return matched
-      const fallback = summarizeWorkspaceMetrics(store.state.status, "")
+      const fallback = summarizeWorkspaceMetrics(store.state.status, ALL_WORKSPACES_VALUE)
       return {
         workspace: fallback.workspace,
         error_count: fallback.errorCount,
         warning_count: fallback.warningCount,
+        checked_edits_total: fallback.checkedTotal,
       }
     })
 
@@ -509,6 +563,12 @@ export const DiagGraphBadge = defineComponent({
     const warningCount = computed(() =>
       workspaceSummary.value && typeof workspaceSummary.value.warning_count === "number"
         ? workspaceSummary.value.warning_count
+        : 0,
+    )
+
+    const checkedCount = computed(() =>
+      workspaceSummary.value && typeof workspaceSummary.value.checked_edits_total === "number"
+        ? workspaceSummary.value.checked_edits_total
         : 0,
     )
 
@@ -533,10 +593,16 @@ export const DiagGraphBadge = defineComponent({
         {
           type: "button",
           class: ["kll-graph-badge", `kll-tone-${tone.value}`],
-          title: tr("badge.tooltip", {
-            errors: errorCount.value,
-            warnings: warningCount.value,
-          }),
+          title:
+            checkedCount.value > 0
+              ? `${tr("badge.tooltip", {
+                  errors: errorCount.value,
+                  warnings: warningCount.value,
+                })} · ${tr("dock.checkedShort", { count: checkedCount.value })}`
+              : tr("badge.tooltip", {
+                  errors: errorCount.value,
+                  warnings: warningCount.value,
+                }),
           "data-testid": "kll-graph-badge",
           "data-tone": tone.value,
           onClick,

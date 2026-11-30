@@ -1,4 +1,7 @@
 import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import ClassVar
 
 from kohakuterrarium.llm.base import ToolSchema
 from kohakuterrarium.modules.tool.base import (
@@ -8,12 +11,18 @@ from kohakuterrarium.modules.tool.base import (
     ToolResult,
 )
 
-from .broker import BROKER
-from .models import DiagnosticsArgs, NavigationArgs, OutlineArgs, ReadArgs
+from .access import agent_target
+from .broker import BROKER, Binding
+from .models import (
+    DiagnosticsArgs,
+    NavigationArgs,
+    OutlineArgs,
+    ReadArgs,
+)
 from .symbols import navigation, outline, read_symbol
 
 DOCS = {
-    "lsp_diagnostics": "Scan workspace-relative paths (omit for workspace); severity: all, error, warning. Incomplete checks are flagged separately.",
+    "lsp_diagnostics": "Scan files or directories across local projects (absolute or relative to working_dir; omit for working_dir); severity: all, error, warning. Incomplete checks are flagged separately.",
     "lsp_outline": "Pass path to list qualified symbols, signatures and line ranges without reading the whole file.",
     "lsp_read_symbol": "Pass path and a qualified symbol such as Class.method; reads just that symbol with line numbers.",
     "lsp_navigation": "Use action definition, references, hover or workspace_symbol. Position actions require path, line and column (1-based); workspace_symbol uses query and optional path to select language.",
@@ -62,10 +71,29 @@ def tool_args(name: str, args: dict) -> dict:
 
 class LensTool(BaseTool):
     needs_context = True
+    path_arguments: ClassVar[dict[str, str]] = {"path": "read", "paths": "read"}
 
     def __init__(self, name: str):
         super().__init__()
         self._name = name
+        self.bind_project: Callable[[Path, ToolContext], Binding] | None = None
+
+    def _binding(self, root: Path, context: ToolContext) -> Binding:
+        if self.bind_project is not None:
+            return self.bind_project(root, context)
+        session = str(
+            getattr(context.session, "session_id", "")
+            or getattr(getattr(context.agent, "session_store", None), "session_id", "")
+            or ""
+        )
+        binding = Binding(root, session, context.agent_name)
+        observers = BROKER.workspace(root).observers
+        owner = context.agent or context.session or self
+        try:
+            observers[owner] = binding
+        except TypeError:
+            observers[self] = binding
+        return binding
 
     @property
     def tool_name(self) -> str:
@@ -104,7 +132,14 @@ class LensTool(BaseTool):
             return ToolResult(error="LSP Lens is disabled")
         data = ARGS[self._name].model_validate(tool_args(self._name, args))
         if isinstance(data, DiagnosticsArgs):
-            result = await BROKER.scan(root, data.paths, data.severity, timeout)
+            resolved = [
+                agent_target(root, value, context) for value in data.paths or [None]
+            ]
+            result = await BROKER.scan_bound(
+                [(self._binding(r, context), p) for r, p in resolved],
+                data.severity,
+                timeout,
+            )
             rows = result.diagnostics
             if len(rows) > 80:
                 top = sorted(
@@ -126,15 +161,23 @@ class LensTool(BaseTool):
                 )
             else:
                 output = result.model_dump_json()
-        elif isinstance(data, ReadArgs):
-            output = await read_symbol(
-                BROKER.pool, root, data.path, data.symbol, timeout
-            )
-        elif isinstance(data, OutlineArgs):
-            tree = await outline(BROKER.pool, root, data.path, timeout)
-            output = tree.model_dump_json()
         else:
-            output = json.dumps(
-                await navigation(BROKER.pool, root, data, timeout), ensure_ascii=False
-            )
+            project, path = agent_target(root, data.path, context)
+            binding = self._binding(project, context)
+            if isinstance(data, ReadArgs):
+                output = await read_symbol(
+                    BROKER.pool, binding, str(path), data.symbol, timeout
+                )
+            elif isinstance(data, OutlineArgs):
+                output = (
+                    await outline(BROKER.pool, binding, str(path), timeout)
+                ).model_dump_json()
+            else:
+                args_at_root = data.model_copy(
+                    update={"path": str(path) if data.path else None}
+                )
+                output = json.dumps(
+                    await navigation(BROKER.pool, binding, args_at_root, timeout),
+                    ensure_ascii=False,
+                )
         return ToolResult(output=output, exit_code=0)

@@ -12,10 +12,13 @@ import { notify, useLocale, useWorkContext } from "@kohakuterrarium/ui-sdk"
 import { getLspLensStore } from "./api.js"
 import { translateLensText } from "./i18n.js"
 import {
+  ALL_WORKSPACES_VALUE,
+  classifyEventTool,
   countOutlineSymbols,
   formatEventTime,
   formatLatencyMs,
   groupDiagnosticsByFile,
+  isAllWorkspaces,
   summarizeToolchain,
   summarizeWorkspaceMetrics,
 } from "./utils.js"
@@ -142,9 +145,15 @@ export const InspectorTab = defineComponent({
     const workspaces = computed(() =>
       status.value && Array.isArray(status.value.workspaces) ? status.value.workspaces : [],
     )
-    const effectiveWorkspace = computed(() => (store ? store.resolveEffectiveWorkspace() : ""))
+    const effectiveWorkspace = computed(() =>
+      store ? store.resolveEffectiveWorkspace() : ALL_WORKSPACES_VALUE,
+    )
+    const isGlobalMode = computed(() => isAllWorkspaces(effectiveWorkspace.value))
     const metrics = computed(() =>
       summarizeWorkspaceMetrics(status.value, effectiveWorkspace.value),
+    )
+    const outlineWorkspace = computed(() =>
+      store ? store.resolveConcreteWorkspace(effectiveWorkspace.value, outlinePathInput.value) : "",
     )
     const toolchain = computed(() =>
       status.value && Array.isArray(status.value.toolchain) ? status.value.toolchain : [],
@@ -154,7 +163,7 @@ export const InspectorTab = defineComponent({
     const rawDiagnostics = computed(() => {
       if (store && store.state.scanResult && Array.isArray(store.state.scanResult.diagnostics)) {
         const scanWs = store.state.scanResult.workspace || ""
-        if (!effectiveWorkspace.value || scanWs === effectiveWorkspace.value) {
+        if (!isGlobalMode.value && (!effectiveWorkspace.value || scanWs === effectiveWorkspace.value)) {
           return store.state.scanResult.diagnostics
         }
       }
@@ -246,15 +255,18 @@ export const InspectorTab = defineComponent({
       outlinePathInput.value = filePath
       activeSubtab.value = "outline"
       collapsedNodes.value = {}
-      if (store && effectiveWorkspace.value && filePath) {
-        void store.fetchOutline(effectiveWorkspace.value, filePath)
+      const targetWs = store
+        ? store.resolveConcreteWorkspace(effectiveWorkspace.value, filePath)
+        : ""
+      if (store && targetWs && filePath) {
+        void store.fetchOutline(targetWs, filePath)
       }
     }
 
     function handleLoadOutline() {
       if (!store) return
       collapsedNodes.value = {}
-      void store.fetchOutline(effectiveWorkspace.value, outlinePathInput.value)
+      void store.fetchOutline(outlineWorkspace.value, outlinePathInput.value)
     }
 
     function toggleOutlineNode(nodeKey) {
@@ -652,7 +664,7 @@ export const InspectorTab = defineComponent({
             {
               type: "button",
               class: "kll-btn kll-btn--primary",
-              disabled: loading || !effectiveWorkspace.value || !outlinePathInput.value.trim(),
+              disabled: loading || !outlineWorkspace.value || !outlinePathInput.value.trim(),
               "data-testid": "kll-outline-load-btn",
               onClick: handleLoadOutline,
             },
@@ -737,12 +749,24 @@ export const InspectorTab = defineComponent({
                   null,
                   list.map((ev, idx) => {
                     const runners = Array.isArray(ev.runners) ? ev.runners : []
+                    const toolName = typeof ev.tool_name === "string" && ev.tool_name.trim() ? ev.tool_name.trim() : "--"
+                    const toolKind = classifyEventTool(toolName)
                     const hasDelta =
                       ev.new_errors > 0 || ev.new_warnings > 0 || ev.resolved_errors > 0
                     return h("tr", { key: `${ev.timestamp}-${idx}`, "data-testid": "kll-event-row" }, [
                       h("td", { class: "kll-mono" }, formatEventTime(ev.timestamp)),
                       h("td", null, ev.agent_name || "--"),
-                      h("td", { class: "kll-mono" }, ev.tool_name || "--"),
+                      h("td", null, [
+                        h(
+                          "span",
+                          {
+                            class: ["kll-tool-badge", `is-tool-${toolKind}`, "kll-mono"],
+                            "data-testid": "kll-event-tool",
+                            "data-tool-kind": toolKind,
+                          },
+                          toolName,
+                        ),
+                      ]),
                       h("td", { class: "kll-cell-path kll-mono", title: ev.path || "" }, ev.path || "--"),
                       h("td", null, [
                         h("div", { class: "kll-delta-row" }, [
@@ -857,18 +881,17 @@ export const InspectorTab = defineComponent({
                 "select",
                 {
                   class: "kll-select kll-mono",
-                  value: store.state.selectedWorkspace,
-                  disabled: workspaces.value.length === 0,
+                  value: store.state.selectedWorkspace || ALL_WORKSPACES_VALUE,
                   "data-testid": "kll-workspace-select",
                   onChange: (event) => store.setSelectedWorkspace(event.target.value),
                 },
                 [
                   h(
                     "option",
-                    { value: "" },
-                    workspaces.value.length === 0
-                      ? tr("inspector.workspaceNone", null)
-                      : tr("inspector.workspaceLabel", null),
+                    { value: ALL_WORKSPACES_VALUE },
+                    workspaces.value.length > 0
+                      ? tr("inspector.workspaceAllCount", { count: workspaces.value.length })
+                      : tr("inspector.workspaceAll", null),
                   ),
                   ...workspaces.value.map((ws) =>
                     h("option", { key: ws.workspace, value: ws.workspace }, ws.workspace),
@@ -882,7 +905,9 @@ export const InspectorTab = defineComponent({
                 type: "text",
                 class: "kll-input kll-mono",
                 value: store.state.manualWorkspace,
-                placeholder: effectiveWorkspace.value || tr("inspector.workspacePlaceholder", null),
+                placeholder: isGlobalMode.value
+                  ? tr("inspector.workspacePlaceholder", null)
+                  : effectiveWorkspace.value || tr("inspector.workspacePlaceholder", null),
                 "data-testid": "kll-workspace-input",
                 onInput: (event) => store.setManualWorkspace(event.target.value),
                 onKeyup: (event) => {

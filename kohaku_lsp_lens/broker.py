@@ -1,8 +1,13 @@
+import asyncio
 from collections import Counter, deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISREG
+from threading import Event
 from time import perf_counter, time
+from weakref import WeakKeyDictionary
 
 from kohakuterrarium.utils.config_dir import config_dir
 
@@ -13,10 +18,19 @@ from .models import (
     Filter,
     LensSettings,
     LensStatusResponse,
+    Outcome,
     ScanResponse,
     WorkspaceSummary,
 )
-from .runners import LANG, Check, check_file, check_in_scan, files, toolchain, within
+from .runners import (
+    LANG,
+    Check,
+    check_file,
+    check_in_scan,
+    files,
+    resolve_target,
+    toolchain,
+)
 
 type Fingerprint = tuple[str, str, str, str, str]
 type FileStamp = tuple[int, int]
@@ -72,11 +86,20 @@ class Binding:
     root: Path
     session: str
     agent: str
+    released: Event = field(default_factory=Event, compare=False, repr=False)
+
+    def check_active(self) -> None:
+        if self.released.is_set():
+            raise RuntimeError("LSP Lens session was detached")
 
 
 @dataclass(slots=True)
 class Workspace:
-    members: dict[object, Binding] = field(default_factory=dict)
+    members: dict[tuple[object, str, str], Binding] = field(default_factory=dict)
+    observers: WeakKeyDictionary[object, Binding] = field(
+        default_factory=WeakKeyDictionary
+    )
+
     diagnostics: dict[str, list[DiagnosticItem]] = field(default_factory=dict)
     file_checks: dict[str, tuple[FileStamp, Check]] = field(default_factory=dict)
     binding_epoch: int = 0
@@ -89,6 +112,9 @@ class Workspace:
     fixed: int = 0
     checked: int = 0
     stamp: float | None = None
+
+    def bindings(self) -> list[Binding]:
+        return [*self.members.values(), *self.observers.values()]
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,27 +164,47 @@ class Broker:
             return next(
                 (
                     root
-                    for root, w in reversed(list(self.workspaces.items()))
-                    if any(b.session == session for b in w.members.values())
+                    for root, w in sorted(
+                        self.workspaces.items(),
+                        key=lambda entry: (
+                            entry[0] == self.recent,
+                            entry[1].stamp or 0,
+                        ),
+                        reverse=True,
+                    )
+                    if any(b.session == session for b in w.bindings())
                 ),
                 None,
             )
         return self.recent
 
-    def register(self, owner: object, binding: Binding) -> None:
-        self.workspace(binding.root).members[owner] = binding
-        self.recent = binding.root
+    def register(self, owner: object, binding: Binding) -> Binding:
+        ws = self.workspace(binding.root)
+        key = owner, binding.session, binding.agent
+        if key not in ws.members:
+            ws.members[key] = binding
+            self.recent = binding.root
+        return ws.members[key]
+
+    def attached(self, owner: object, binding: Binding) -> bool:
+        return (
+            self.workspace(binding.root).members.get(
+                (owner, binding.session, binding.agent)
+            )
+            is binding
+        )
 
     def detach(self, owner: object, binding: Binding) -> bool:
         ws = self.workspace(binding.root)
-        if ws.members.get(owner) is not binding:
+        if not self.attached(owner, binding):
             return False
-        del ws.members[owner]
+        del ws.members[owner, binding.session, binding.agent]
+        binding.released.set()
         ws.binding_epoch += 1
-        return not ws.members
+        return not ws.bindings()
 
     async def stop_unowned_workspace(self, root: Path) -> None:
-        if not self.workspace(root).members:
+        if not self.workspace(root).bindings():
             await self.pool.stop_workspace(root)
 
     async def unregister(self, owner: object, binding: Binding) -> None:
@@ -166,26 +212,28 @@ class Broker:
             await self.stop_unowned_workspace(binding.root)
 
     def blockers(self, binding: Binding) -> list[DiagnosticItem]:
+        ws = self.workspaces.get(binding.root)
+        if ws is None:
+            return []
         return [
             d
-            for (session, _), rows in self.workspace(binding.root).introduced.items()
+            for (session, _), rows in ws.introduced.items()
             if session == binding.session
             for d in rows
         ]
 
-    def status(self, root: Path | None) -> LensStatusResponse:
-        if root is not None:
-            self.workspace(root)
+    def status(self, root: Path | str | None) -> LensStatusResponse:
+        aggregate = root == "__all__"
+        if isinstance(root, str) and not aggregate:
+            root = Path(root).resolve()
         summaries = []
         for path, ws in self.workspaces.items():
             rows = [d for group in ws.diagnostics.values() for d in group]
             summaries.append(
                 WorkspaceSummary(
                     workspace=str(path),
-                    session_ids=sorted(
-                        {b.session for b in ws.members.values() if b.session}
-                    ),
-                    agent_names=sorted({b.agent for b in ws.members.values()}),
+                    session_ids=sorted({b.session for b in ws.bindings() if b.session}),
+                    agent_names=sorted({b.agent for b in ws.bindings()}),
                     error_count=sum(d.severity == "error" for d in rows),
                     warning_count=sum(d.severity == "warning" for d in rows),
                     caught_errors_total=ws.caught,
@@ -194,22 +242,45 @@ class Broker:
                     last_checked_at=ws.stamp,
                 )
             )
-        ws = self.workspaces.get(root) if root else None
+        selected = (
+            list(self.workspaces.items())
+            if aggregate
+            else (
+                [(root, self.workspaces[root])]
+                if isinstance(root, Path) and root in self.workspaces
+                else []
+            )
+        )
+        diagnostics = []
+        events = []
+        failures = {}
+        for project, ws in selected:
+            diagnostics.extend(
+                d.model_copy(update={"path": (project / d.path).as_posix()})
+                if aggregate
+                else d
+                for group in ws.diagnostics.values()
+                for d in group
+            )
+            events.extend(
+                e.model_copy(update={"path": (project / e.path).as_posix()})
+                if aggregate
+                else e
+                for e in ws.events
+            )
+            for group in ws.failures.values():
+                failures.update(group)
         return LensStatusResponse(
             settings=self.settings(),
             workspaces=summaries,
             active_workspace=str(root) if root else None,
             toolchain=toolchain(
                 self.pool,
-                root or Path.cwd(),
-                {k: v for f in ws.failures.values() for k, v in f.items()}
-                if ws
-                else {},
+                root if isinstance(root, Path) else self.recent or Path.cwd(),
+                failures,
             ),
-            diagnostics=[d for group in ws.diagnostics.values() for d in group]
-            if ws
-            else [],
-            recent_events=list(reversed(ws.events)) if ws else [],
+            diagnostics=diagnostics,
+            recent_events=sorted(events, key=lambda e: e.timestamp, reverse=True),
         )
 
     def _remember_check(
@@ -302,6 +373,7 @@ class Broker:
         self.recent = root
         event = EditCheckEvent(
             timestamp=ws.stamp,
+            outcome="incomplete" if failures else "ok",
             session_id=binding.session,
             agent_name=binding.agent,
             tool_name=tool,
@@ -324,40 +396,159 @@ class Broker:
     async def scan(
         self, root: Path, paths: list[str] | None, severity: Filter, timeout: float
     ) -> ScanResponse:
-        start = perf_counter()
-        ws = self.workspace(root)
-        self.recent = root
-        candidates = (
-            list(dict.fromkeys(within(root, p) for p in paths))
-            if paths
-            else files(root, set(LANG.values()))
+        targets = [resolve_target(root, v) for v in paths or [None]]
+        return await self.scan_bound(
+            [(Binding(r, "", ""), p) for r, p in targets], severity, timeout
         )
+
+    def activity(
+        self,
+        b: Binding,
+        name: str,
+        path: str,
+        start: float,
+        runners: set[str],
+        errors: int,
+        warnings: int,
+        outcome: Outcome,
+    ) -> None:
+        if b.released.is_set():
+            return
+        ws = self.workspace(b.root)
+        ws.stamp = time()
+        ws.checked += 1
+        self.recent = b.root
+        ws.events.append(
+            EditCheckEvent(
+                timestamp=ws.stamp,
+                session_id=b.session,
+                agent_name=b.agent,
+                tool_name=name,
+                path=path,
+                new_errors=errors,
+                new_warnings=warnings,
+                resolved_errors=0,
+                duration_ms=(perf_counter() - start) * 1000,
+                runners=sorted(runners),
+                outcome=outcome,
+            )
+        )
+
+    async def scan_bound(
+        self, targets: list[tuple[Binding, Path]], severity: Filter, timeout: float
+    ) -> ScanResponse:
+        groups: dict[Binding, list[Path]] = {}
+        for binding, path in targets:
+            binding.check_active()
+            groups.setdefault(binding, []).append(path)
+        start = perf_counter()
         rows = []
         runners = set()
-        project_runs: dict[tuple[Path, str], tuple[int, str]] = {}
-        for path in candidates:
-            rel = path.relative_to(root).as_posix()
-            stamp = file_stamp(path)
-            ws.file_checks.pop(rel, None)
-            check = await check_in_scan(
-                self.pool, root, path, timeout, not paths, project_runs
+        seen: set[Path] = set()
+        # Prefer the nearest explicitly requested project for overlapping directories.
+        for binding, paths in sorted(
+            groups.items(), key=lambda g: -len(g[0].root.parts)
+        ):
+            root = binding.root
+            ws = self.workspace(root)
+            local_start = perf_counter()
+            engines: set[str] = set()
+            new = Counter()
+            outcome: Outcome = "failed"
+            partial = False
+            label = (
+                paths[0].relative_to(root).as_posix() if len(set(paths)) == 1 else "."
             )
-            self._remember_check(root, path, stamp, check)
-            result = check.diagnostics + incomplete(rel, check.failures)
-            ws.diagnostics[rel] = result
-            ws.failures[rel] = check.failures
-            rows.extend(result)
-            runners.update(check.runners)
-        ws.stamp = time()
+            try:
+                candidates: dict[Path, bool] = {}
+                for target in paths:
+                    binding.check_active()
+                    if target.is_dir():
+                        listing = await asyncio.to_thread(
+                            files, target, set(LANG.values())
+                        )
+                        binding.check_active()
+                        candidates.update((p, True) for p in listing)
+                    elif target.is_file():
+                        candidates.setdefault(target, False)
+                    else:
+                        raise FileNotFoundError(str(target))
+                project_runs: dict[tuple[Path, str], tuple[int, str]] = {}
+                for path, full in candidates.items():
+                    binding.check_active()
+                    if path in seen:
+                        continue
+                    seen.add(path)
+                    rel = path.relative_to(root).as_posix()
+                    stamp = file_stamp(path)
+                    ws.file_checks.pop(rel, None)
+                    epoch = ws.binding_epoch
+                    check = await check_in_scan(
+                        self.pool, root, path, timeout, full, project_runs
+                    )
+                    binding.check_active()
+                    if ws.binding_epoch == epoch:
+                        self._remember_check(root, path, stamp, check)
+                    result = check.diagnostics + incomplete(rel, check.failures)
+                    added = Counter(map(fingerprint, check.diagnostics)) - Counter(
+                        map(fingerprint, ws.diagnostics.get(rel, []))
+                    )
+                    for fp, count in added.items():
+                        new[fp[0]] += count
+                    ws.diagnostics[rel] = result
+                    ws.failures[rel] = check.failures
+                    rows.extend(
+                        d.model_copy(update={"path": path.as_posix()})
+                        if len(groups) > 1
+                        else d
+                        for d in result
+                    )
+                    engines.update(check.runners)
+                    partial = partial or bool(check.failures)
+                outcome = "incomplete" if partial else "ok"
+            finally:
+                self.activity(
+                    binding,
+                    "lsp_diagnostics",
+                    label,
+                    local_start,
+                    engines,
+                    new["error"],
+                    new["warning"],
+                    outcome,
+                )
+            runners.update(engines)
         return ScanResponse(
-            workspace=str(root),
-            scanned_files=len(candidates),
+            workspace=str(next(iter(groups)).root) if len(groups) == 1 else "__all__",
+            scanned_files=len(seen),
             duration_ms=(perf_counter() - start) * 1000,
             runners=sorted(runners),
             error_count=sum(d.severity == "error" for d in rows),
             warning_count=sum(d.severity == "warning" for d in rows),
             diagnostics=select_severity(rows, severity),
         )
+
+    @contextmanager
+    def observe(self, binding: Binding, tool: str, path: Path) -> Iterator[set[str]]:
+        binding.check_active()
+        start = perf_counter()
+        engines: set[str] = set()
+        outcome: Outcome = "failed"
+        try:
+            yield engines
+            binding.check_active()
+            outcome = "ok"
+        finally:
+            self.activity(
+                binding,
+                tool,
+                path.relative_to(binding.root).as_posix(),
+                start,
+                engines,
+                0,
+                0,
+                outcome,
+            )
 
 
 BROKER = Broker()

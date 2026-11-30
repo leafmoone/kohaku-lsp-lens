@@ -43,6 +43,8 @@ def workspace_root(workspace: str | None, session_id: str | None) -> Path:
 async def status(
     session_id: str | None = None, workspace: str | None = None
 ) -> LensStatusResponse:
+    if workspace == "__all__":
+        return BROKER.status("__all__")
     root = (
         workspace_root(workspace, session_id)
         if workspace

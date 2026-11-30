@@ -171,6 +171,10 @@ html[data-ks-bg-active="true"] .kll-dock-bar {
   color: var(--kll-ok);
 }
 
+.kll-dock-cell.is-checked {
+  color: var(--kll-accent);
+}
+
 .kll-dock-actions {
   display: inline-flex;
   align-items: center;
@@ -1063,6 +1067,46 @@ html.dark .kll-btn--primary {
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
+}
+
+.kll-tool-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 9999px;
+  border: 1px solid var(--kll-border);
+  background: var(--kll-surface-alt);
+  color: var(--kll-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.kll-tool-badge.is-tool-edit {
+  border-color: var(--kll-warn-border);
+  background: var(--kll-warn-bg);
+  color: var(--kll-warn);
+}
+
+.kll-tool-badge.is-tool-lsp-diag {
+  border-color: color-mix(in srgb, var(--kll-accent) 42%, transparent);
+  background: var(--kll-accent-soft);
+  color: var(--kll-accent);
+}
+
+.kll-tool-badge.is-tool-lsp-outline,
+.kll-tool-badge.is-tool-lsp-read {
+  border-color: var(--kll-ok-border);
+  background: var(--kll-ok-bg);
+  color: var(--kll-ok);
+}
+
+.kll-tool-badge.is-tool-lsp-nav,
+.kll-tool-badge.is-tool-lsp-other {
+  border-color: var(--kll-border-strong);
+  background: color-mix(in srgb, var(--kll-accent) 9%, var(--kll-surface-alt));
+  color: var(--kll-text);
 }
 
 /* Settings section */
