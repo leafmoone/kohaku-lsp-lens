@@ -100,7 +100,7 @@ class LspLensPlugin(BasePlugin):
             },
             "timeout_ms": {
                 "type": "integer",
-                "default": 4000,
+                "default": 10000,
                 "minimum": 500,
                 "maximum": 30000,
                 "doc": "Per-file diagnostic timeout",
@@ -202,12 +202,8 @@ class LspLensPlugin(BasePlugin):
         if path.suffix.lower() not in LANG:
             return None
         try:
-            before = (
-                await BROKER.check(
-                    binding.root, path, settings.timeout_ms / 1000, False
-                )
-                if path.is_file()
-                else Check([], [], {}, 0.0)
+            before = await BROKER.baseline_or_check(
+                binding.root, path, settings.timeout_ms / 1000
             )
         except (OSError, UnicodeError) as exc:
             before = Check([], [], {"input": str(exc)}, 0.0)

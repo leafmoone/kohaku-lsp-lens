@@ -251,7 +251,7 @@ def test_routes_and_manifest(tmp_path, monkeypatch):
         response = client.get("/status", params={"workspace": str(root)})
         assert response.is_success, response.text
         got = LensStatusResponse.model_validate(response.json())
-        assert got.active_workspace == str(root) and got.settings.timeout_ms == 4000
+        assert got.active_workspace == str(root) and got.settings.timeout_ms == 10000
         patch = client.post("/settings", json={"timeout_ms": 700, "max_blockers": 3})
         assert patch.is_success and patch.json() == {
             **got.settings.model_dump(),

@@ -1,6 +1,7 @@
 from collections import Counter, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from stat import S_ISREG
 from time import perf_counter, time
 
 from kohakuterrarium.utils.config_dir import config_dir
@@ -18,10 +19,19 @@ from .models import (
 from .runners import LANG, Check, check_file, check_in_scan, files, toolchain, within
 
 type Fingerprint = tuple[str, str, str, str, str]
+type FileStamp = tuple[int, int]
 
 
 def fingerprint(d: DiagnosticItem) -> Fingerprint:
     return d.severity, d.source, d.code, d.message, d.line_text.strip()
+
+
+def file_stamp(path: Path) -> FileStamp | None:
+    try:
+        stat = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return (stat.st_mtime_ns, stat.st_size) if S_ISREG(stat.st_mode) else None
 
 
 def settings_path() -> Path:
@@ -68,6 +78,7 @@ class Binding:
 class Workspace:
     members: dict[object, Binding] = field(default_factory=dict)
     diagnostics: dict[str, list[DiagnosticItem]] = field(default_factory=dict)
+    file_checks: dict[str, tuple[FileStamp, Check]] = field(default_factory=dict)
     introduced: dict[tuple[str, str], list[DiagnosticItem]] = field(
         default_factory=dict
     )
@@ -190,8 +201,35 @@ class Broker:
             recent_events=list(reversed(ws.events)) if ws else [],
         )
 
+    def _remember_check(
+        self, root: Path, path: Path, stamp: FileStamp | None, check: Check
+    ) -> None:
+        if stamp is not None and not check.failures and file_stamp(path) == stamp:
+            self.workspace(root).file_checks[path.relative_to(root).as_posix()] = (
+                stamp,
+                check,
+            )
+
     async def check(self, root: Path, path: Path, timeout: float, full: bool) -> Check:
-        return await check_file(self.pool, root, path, timeout, full)
+        stamp = file_stamp(path)
+        self.workspace(root).file_checks.pop(path.relative_to(root).as_posix(), None)
+        check = await check_file(self.pool, root, path, timeout, full)
+        self._remember_check(root, path, stamp, check)
+        return check
+
+    async def baseline_or_check(self, root: Path, path: Path, timeout: float) -> Check:
+        stamp = file_stamp(path)
+        checks = self.workspace(root).file_checks
+        rel = path.relative_to(root).as_posix()
+        cached = checks.get(rel)
+        if cached is not None and cached[0] != stamp:
+            # A detected external change can invalidate checks of files that import this one.
+            checks.clear()
+        if stamp is None:
+            return Check([], [], {}, 0.0)
+        if cached is not None and cached[0] == stamp and not cached[1].failures:
+            return replace(cached[1], elapsed=0.0)
+        return await self.check(root, path, timeout, False)
 
     def record(
         self, binding: Binding, tool: str, path: Path, before: Check, after: Check
@@ -199,6 +237,11 @@ class Broker:
         root = binding.root
         ws = self.workspace(root)
         rel = path.relative_to(root).as_posix()
+        # An edit can affect diagnostics in other files. Only retain the fresh post-edit check.
+        current = ws.file_checks.get(rel)
+        ws.file_checks.clear()
+        if current is not None and current[1] is after:
+            ws.file_checks[rel] = current
         key = binding.session, rel
         old = Counter(map(fingerprint, before.diagnostics))
         new = []
@@ -279,10 +322,13 @@ class Broker:
         runners = set()
         project_runs: dict[tuple[Path, str], tuple[int, str]] = {}
         for path in candidates:
+            rel = path.relative_to(root).as_posix()
+            stamp = file_stamp(path)
+            ws.file_checks.pop(rel, None)
             check = await check_in_scan(
                 self.pool, root, path, timeout, not paths, project_runs
             )
-            rel = path.relative_to(root).as_posix()
+            self._remember_check(root, path, stamp, check)
             result = check.diagnostics + incomplete(rel, check.failures)
             ws.diagnostics[rel] = result
             ws.failures[rel] = check.failures

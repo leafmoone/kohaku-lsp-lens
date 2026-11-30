@@ -15,7 +15,7 @@ class LensSettings(Model):
     enabled: bool = True
     auto_diagnostics: bool = True
     commit_guard: bool = True
-    timeout_ms: int = Field(default=4000, ge=500, le=30000)
+    timeout_ms: int = Field(default=10000, ge=500, le=30000)
     max_blockers: int = Field(default=8, ge=1, le=30)
     dock_overlay_visible: bool = True
 
