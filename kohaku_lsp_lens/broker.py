@@ -3,9 +3,11 @@ from collections import Counter, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 from stat import S_ISREG
-from threading import Event
+from tempfile import TemporaryDirectory
+from threading import Event, Lock
 from time import perf_counter, time
 from weakref import WeakKeyDictionary
 
@@ -25,10 +27,12 @@ from .models import (
 from .runners import (
     LANG,
     Check,
+    ToolEnvironment,
     check_file,
     check_in_scan,
     files,
     resolve_target,
+    tool_environment,
     toolchain,
 )
 
@@ -50,6 +54,18 @@ def file_stamp(path: Path) -> FileStamp | None:
 
 def settings_path() -> Path:
     return config_dir() / "lsp_lens_settings.json"
+
+
+_CONFIGURE_LOCK = Lock()
+
+
+@lru_cache(maxsize=8)
+def _read_settings(path: Path, stamp: FileStamp | None) -> LensSettings:
+    return (
+        LensSettings.model_validate_json(path.read_bytes())
+        if stamp is not None
+        else LensSettings()
+    )
 
 
 def select_severity(
@@ -134,20 +150,24 @@ class Broker:
 
     def settings(self) -> LensSettings:
         path = settings_path()
-        return (
-            LensSettings.model_validate_json(path.read_bytes())
-            if path.is_file()
-            else LensSettings()
-        )
+        return _read_settings(path, file_stamp(path))
 
     def configure(self, patch: LensSettings) -> LensSettings:
-        current = self.settings()
-        values = {**current.model_dump(), **patch.model_dump(exclude_unset=True)}
-        updated = LensSettings.model_validate(values)
-        path = settings_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(updated.model_dump_json(indent=2), encoding="utf-8")
-        return updated
+        with _CONFIGURE_LOCK:
+            path = settings_path()
+            current = _read_settings(path, file_stamp(path))
+            values = {**current.model_dump(), **patch.model_dump(exclude_unset=True)}
+            updated = LensSettings.model_validate(values)
+            # Readers need not wait for the writer and must not see a partial JSON document.
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=path.parent) as stage:
+                temporary = Path(stage) / path.name
+                temporary.write_text(
+                    updated.model_dump_json(indent=2), encoding="utf-8"
+                )
+                temporary.replace(path)
+            _read_settings.cache_clear()
+            return updated
 
     def workspace(self, root: Path) -> Workspace:
         if root not in self.workspaces:
@@ -222,10 +242,32 @@ class Broker:
             for d in rows
         ]
 
-    def status(self, root: Path | str | None) -> LensStatusResponse:
-        aggregate = root == "__all__"
-        if isinstance(root, str) and not aggregate:
+    def _status_inputs(
+        self, root: Path | str | None, recent: Path | None
+    ) -> tuple[Path | str | None, LensSettings, ToolEnvironment]:
+        if isinstance(root, str) and root != "__all__":
             root = Path(root).resolve()
+        return (
+            root,
+            self.settings(),
+            tool_environment(root if isinstance(root, Path) else recent),
+        )
+
+    def status(self, root: Path | str | None) -> LensStatusResponse:
+        return self._status_snapshot(*self._status_inputs(root, self.recent))
+
+    async def read_status(self, root: Path | str | None) -> LensStatusResponse:
+        inputs = await asyncio.to_thread(self._status_inputs, root, self.recent)
+        # Sample all loop-owned collections together after I/O, without yielding or handing them to a worker.
+        return self._status_snapshot(*inputs)
+
+    def _status_snapshot(
+        self,
+        root: Path | str | None,
+        settings: LensSettings,
+        environment: ToolEnvironment,
+    ) -> LensStatusResponse:
+        aggregate = root == "__all__"
         summaries = []
         for path, ws in self.workspaces.items():
             rows = [d for group in ws.diagnostics.values() for d in group]
@@ -271,14 +313,10 @@ class Broker:
             for group in ws.failures.values():
                 failures.update(group)
         return LensStatusResponse(
-            settings=self.settings(),
+            settings=settings,
             workspaces=summaries,
             active_workspace=str(root) if root else None,
-            toolchain=toolchain(
-                self.pool,
-                root if isinstance(root, Path) else self.recent or Path.cwd(),
-                failures,
-            ),
+            toolchain=toolchain(self.pool, environment, failures),
             diagnostics=diagnostics,
             recent_events=sorted(events, key=lambda e: e.timestamp, reverse=True),
         )

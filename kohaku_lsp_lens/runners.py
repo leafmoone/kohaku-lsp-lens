@@ -13,7 +13,8 @@ from collections.abc import Iterable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from time import perf_counter
+from threading import Lock
+from time import monotonic, perf_counter
 
 import yaml
 
@@ -712,9 +713,46 @@ async def check_in_scan(
     return Check(diagnostics, runners, failures, (perf_counter() - start) * 1000)
 
 
+_TOOLS = CLI | {
+    name: [lang for lang, server in SERVERS.items() if server == name]
+    for name in set(SERVERS.values())
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ToolEnvironment:
+    root: Path
+    binaries: dict[str, str | None]
+    eslint_configured: bool
+
+
+_ENV_CACHE: dict[tuple[Path, str], tuple[float, ToolEnvironment]] = {}
+_ENV_LOCK = Lock()
+
+
+def tool_environment(root: Path | None) -> ToolEnvironment:
+    directory = root if root is not None else Path.cwd()
+    key = directory, os.environ.get("PATH", "")
+    with _ENV_LOCK:
+        cached = _ENV_CACHE.get(key)
+        if cached is not None and monotonic() < cached[0]:
+            return cached[1]
+        env = ToolEnvironment(
+            directory,
+            {name: executable(directory, name) for name in _TOOLS},
+            eslint_config(directory),
+        )
+        if key not in _ENV_CACHE and len(_ENV_CACHE) >= 32:
+            del _ENV_CACHE[next(iter(_ENV_CACHE))]
+        _ENV_CACHE[key] = monotonic() + 30.0, env
+        return env
+
+
 def toolchain(
-    pool: LspPool, root: Path, failures: dict[str, str]
+    pool: LspPool, root: Path | ToolEnvironment, failures: dict[str, str]
 ) -> list[ToolchainItem]:
+    # The HTTP path supplies an already probed environment; pool state stays on its owning loop.
+    env = tool_environment(root) if isinstance(root, Path) else root
     rows = [
         ToolchainItem(
             id=n,
@@ -729,23 +767,19 @@ def toolchain(
         )
         for lang, n in BUILTINS.items()
     ]
-    all_tools = CLI | {
-        name: [lang for lang, server in SERVERS.items() if server == name]
-        for name in set(SERVERS.values())
-    }
-    for name, languages in sorted(all_tools.items()):
-        exe = executable(root, name)
+    for name, languages in sorted(_TOOLS.items()):
+        exe = env.binaries[name]
         active = next(
             (
                 c
                 for key, c in pool.clients.items()
-                if root in pool.owners.get(key, ()) and SERVERS.get(key[1]) == name
+                if env.root in pool.owners.get(key, ()) and SERVERS.get(key[1]) == name
             ),
             None,
         )
         exe = active.binary if active else exe
         err = failures.get(name)
-        enabled = name != "eslint" or eslint_config(root)
+        enabled = name != "eslint" or env.eslint_configured
         rows.append(
             ToolchainItem(
                 id=name,

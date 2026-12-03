@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -44,18 +45,18 @@ async def status(
     session_id: str | None = None, workspace: str | None = None
 ) -> LensStatusResponse:
     if workspace == "__all__":
-        return BROKER.status("__all__")
+        return await BROKER.read_status("__all__")
     root = (
-        workspace_root(workspace, session_id)
+        await asyncio.to_thread(workspace_root, workspace, session_id)
         if workspace
         else BROKER.root(None, session_id)
     )
-    return BROKER.status(root)
+    return await BROKER.read_status(root)
 
 
 @router.post("/settings")
 async def settings(patch: LensSettings) -> LensSettings:
-    return BROKER.configure(patch)
+    return await asyncio.to_thread(BROKER.configure, patch)
 
 
 @router.post("/scan")
