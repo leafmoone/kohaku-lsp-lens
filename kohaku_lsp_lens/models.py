@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 Severity = Literal["error", "warning", "info", "hint"]
 Filter = Literal["all", "error", "warning"]
@@ -138,8 +138,25 @@ class OutlineArgs(Model):
     path: str
 
 
+NonEmptyName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 class ReadArgs(OutlineArgs):
-    symbol: str
+    symbol: NonEmptyName | None = None
+    symbols: list[NonEmptyName] | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def one_symbol_input(self) -> Self:
+        if (self.symbol is None) == (self.symbols is None):
+            raise ValueError("Provide exactly one of symbol or symbols")
+        return self
+
+
+class RenameArgs(OutlineArgs):
+    line: int = Field(ge=1)
+    column: int = Field(ge=1)
+    new_name: NonEmptyName
+    apply: bool
 
 
 class NavigationArgs(Model):

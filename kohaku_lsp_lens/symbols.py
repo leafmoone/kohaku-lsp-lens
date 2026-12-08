@@ -1,14 +1,16 @@
 import ast
 import asyncio
 import re
+from codecs import BOM_UTF8
+from dataclasses import dataclass
 from pathlib import Path
 
 from kohakuterrarium.utils.logging import get_logger
 
 from .broker import BROKER, Binding
-from .lsp_client import SERVERS, LspError, LspPool, project_root
-from .models import NavigationArgs, OutlineResponse, SymbolNode
-from .runners import LANG, binary, files, resolve_target, within
+from .lsp_client import LspError, LspPool, project_root, uri_path
+from .models import NavigationArgs, OutlineResponse, RenameArgs, SymbolNode
+from .runners import LANG, files, resolve_target, select_server, within
 
 logger = get_logger(__name__)
 
@@ -158,13 +160,10 @@ def lsp_symbols(rows: list[dict], parent: str, lines: list[str]) -> list[SymbolN
 def symbol_server(
     root: Path, path: Path | None, language: str
 ) -> tuple[str | None, str | None]:
-    server = SERVERS.get(language)
-    if server is None:
-        return None, None
     cwd = project_root(root, path, language) if path is not None else root
     if language == "rust" and not (cwd / "Cargo.toml").is_file():
-        return server, None
-    return server, binary(root, server) or binary(cwd, server)
+        return None, None
+    return select_server(root, cwd, language)
 
 
 def query_target(scope: Binding | Path, filename: str | None) -> tuple[Binding, Path]:
@@ -179,15 +178,15 @@ async def outline(
 ) -> OutlineResponse:
     binding, path = query_target(root, filename)
     with BROKER.observe(binding, "lsp_outline", path) as engines:
-        tree = await _outline(pool, binding.root, path, timeout)
+        text = path.read_text(encoding="utf-8-sig")
+        tree = await _outline(pool, binding.root, path, text, timeout)
         engines.add(tree.source_engine)
         return tree
 
 
 async def _outline(
-    pool: LspPool, root: Path, path: Path, timeout: float
+    pool: LspPool, root: Path, path: Path, text: str, timeout: float
 ) -> OutlineResponse:
-    text = path.read_text(encoding="utf-8-sig")
     lines = text.splitlines()
     language = LANG.get(path.suffix.lower(), "text")
     server, exe = symbol_server(root, path, language)
@@ -226,17 +225,24 @@ async def _outline(
 
 
 async def read_symbol(
-    pool: LspPool, root: Path | Binding, filename: str, symbol: str, timeout: float
+    pool: LspPool,
+    root: Path | Binding,
+    filename: str,
+    symbols: list[str],
+    timeout: float,
 ) -> str:
     binding, path = query_target(root, filename)
     with BROKER.observe(binding, "lsp_read_symbol", path) as engines:
-        tree = await _outline(pool, binding.root, path, timeout)
+        text = path.read_text(encoding="utf-8-sig")
+        tree = await _outline(pool, binding.root, path, text, timeout)
         engines.add(tree.source_engine)
-        return _symbol_text(binding.root, tree, symbol)
+        nodes, lines = flatten(tree.symbols), text.splitlines()
+        return "\n\n".join(_symbol_text(tree, nodes, lines, name) for name in symbols)
 
 
-def _symbol_text(root: Path, result: OutlineResponse, symbol: str) -> str:
-    nodes = flatten(result.symbols)
+def _symbol_text(
+    result: OutlineResponse, nodes: list[SymbolNode], text: list[str], symbol: str
+) -> str:
     matches = [s for s in nodes if s.qualname == symbol] or [
         s for s in nodes if s.name == symbol
     ]
@@ -245,7 +251,6 @@ def _symbol_text(root: Path, result: OutlineResponse, symbol: str) -> str:
             f"Symbol not found or ambiguous: {symbol}; use its qualified name"
         )
     n = matches[0]
-    text = within(root, result.path).read_text(encoding="utf-8-sig").splitlines()
     return (
         f"{result.path}:{n.start_line}-{n.end_line} ({result.source_engine})\n"
         + "\n".join(
@@ -410,10 +415,7 @@ async def _navigation(
             raise ValueError(
                 "path, line and column are required for this navigation action"
             )
-        lines = text.splitlines()
-        if args.line > len(lines) or args.column > len(lines[args.line - 1]) + 1:
-            raise ValueError("Position is outside the document")
-        line = lines[args.line - 1]
+        line, position = document_position(text, args.line, args.column)
         pos = args.column - 1
         name = next(
             (m[0] for m in re.finditer(r"[\w$]+", line) if m.start() <= pos < m.end()),
@@ -422,10 +424,7 @@ async def _navigation(
         method = "textDocument/" + args.action
         params = {
             "textDocument": {"uri": path.as_uri()},
-            "position": {
-                "line": args.line - 1,
-                "character": len(line[:pos].encode("utf-16-le")) // 2,
-            },
+            "position": position,
         }
         if args.action == "references":
             params["context"] = {"includeDeclaration": True}
@@ -443,3 +442,131 @@ async def _navigation(
         raise ValueError("No identifier at that position")
     result = await asyncio.to_thread(local_navigation, root, args, path, language, name)
     return {**result, "lsp_error": failure} if failure else result
+
+
+def document_position(text: str, line: int, column: int) -> tuple[str, dict[str, int]]:
+    lines = re.split(r"\r\n|\r|\n", text)
+    if line > len(lines) or column > len(lines[line - 1]) + 1:
+        raise ValueError("Position is outside the document")
+    source = lines[line - 1]
+    return source, {
+        "line": line - 1,
+        "character": len(source[: column - 1].encode("utf-16-le")) // 2,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class RenameEdit:
+    line: int
+    start: int
+    end: int
+    old: str
+    new: str
+
+
+@dataclass(frozen=True, slots=True)
+class RenameFile:
+    path: Path
+    content: bytes
+    edits: list[RenameEdit]
+
+
+def utf16_column(line: str, units: int) -> int:
+    encoded = line.encode("utf-16-le")
+    if not 0 <= units * 2 <= len(encoded):
+        raise ValueError("UTF-16 column is outside the document")
+    return len(encoded[: units * 2].decode("utf-16-le"))
+
+
+def rename_file(path: Path, rows: list[dict]) -> RenameFile:
+    original = path.read_bytes()
+    text = original.decode("utf-8-sig")
+    breaks = list(re.finditer(r"\r\n|\r|\n", text))
+    starts = [0, *(m.end() for m in breaks)]
+    ends = [*(m.start() for m in breaks), len(text)]
+
+    def offset(pos: dict) -> int:
+        line = pos["line"]
+        if not 0 <= line < len(starts):
+            raise ValueError(f"Edit line is outside {path}")
+        return starts[line] + utf16_column(
+            text[starts[line] : ends[line]], pos["character"]
+        )
+
+    edits = []
+    for row in rows:
+        span = row["range"]
+        start, end = offset(span["start"]), offset(span["end"])
+        edits.append(
+            RenameEdit(
+                span["start"]["line"] + 1, start, end, text[start:end], row["newText"]
+            )
+        )
+    edits.sort(key=lambda edit: (edit.start, edit.end))
+    limit = len(text)
+    for edit in reversed(edits):
+        if not edit.start <= edit.end <= limit:
+            raise ValueError(f"Invalid or overlapping rename edits for {path}")
+        text = text[: edit.start] + edit.new + text[edit.end :]
+        limit = edit.start
+    content = (BOM_UTF8 if original.startswith(BOM_UTF8) else b"") + text.encode(
+        "utf-8"
+    )
+    return RenameFile(path, content, edits)
+
+
+def workspace_edits(root: Path, edit: dict) -> dict[Path, list[dict]]:
+    documents = edit.get("documentChanges", [])
+    if any("kind" in row for row in documents):
+        raise LspError(
+            "Rename resource operations (create, rename, delete) are not supported"
+        )
+    entries = [
+        *edit.get("changes", {}).items(),
+        *((row["textDocument"]["uri"], row["edits"]) for row in documents),
+    ]
+    files: dict[Path, list[dict]] = {}
+    for uri, rows in entries:
+        if not uri.startswith("file://"):
+            raise LspError(f"Rename requires a workspace file, not {uri}")
+        path = uri_path(uri)
+        if not path.is_relative_to(root) or not (path := path.resolve()).is_relative_to(
+            root
+        ):
+            raise PermissionError(f"Rename edit is outside the workspace: {path}")
+        if rows:
+            files.setdefault(path, []).extend(rows)
+    return files
+
+
+async def rename(
+    pool: LspPool, binding: Binding, path: Path, args: RenameArgs, timeout: float
+) -> list[RenameFile]:
+    root = binding.root
+    language = LANG.get(path.suffix.lower(), "text")
+    server, exe = symbol_server(root, path, language)
+    if not exe or not server:
+        raise LspError(f"No language server installed for {language} rename")
+    raw = path.read_bytes().decode("utf-8-sig")
+    _, position = document_position(raw, args.line, args.column)
+    with BROKER.observe(binding, "lsp_rename", path) as engines:
+        engines.add(server)
+        edit = await pool.call(
+            root,
+            language,
+            exe,
+            timeout,
+            "textDocument/rename",
+            path,
+            raw,
+            {
+                "textDocument": {"uri": path.as_uri()},
+                "position": position,
+                "newName": args.new_name,
+            },
+        )
+        binding.check_active()
+        return [
+            rename_file(file, rows)
+            for file, rows in workspace_edits(root, edit or {}).items()
+        ]

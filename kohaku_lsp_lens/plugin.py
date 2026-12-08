@@ -69,10 +69,6 @@ def commit_directories(command: str) -> list[list[str]]:
     return targets
 
 
-def commits(command: str) -> bool:
-    return bool(commit_directories(command))
-
-
 def git_workspace(root: Path) -> Path:
     return next((p for p in (root, *root.parents) if (p / ".git").exists()), root)
 
@@ -146,7 +142,9 @@ class LspLensPlugin(BasePlugin):
             "LSP Lens is active globally across all local directories and repositories. "
             "Before reading large code files (>150 lines), call lsp_outline(path) and lsp_read_symbol(path, symbol) "
             "to inspect exact symbols with minimal tokens. After editing or before finishing a task, call "
-            "lsp_diagnostics(paths=[...]) on the target file or repository root. Fix STOP errors before committing."
+            "lsp_diagnostics(paths=[...]) on the target file or repository root. Use lsp_navigation to find "
+            "definitions or references, and lsp_rename to preview or apply a workspace rename. "
+            "Fix STOP errors before committing."
         )
 
     def _attach(self, root: Path, tool_context: ToolContext | None) -> Binding:
@@ -421,9 +419,13 @@ class LspLensPlugin(BasePlugin):
                 "Check incomplete: " + render(d)
                 for d in incomplete(e.path, delta.failures)
             )
-        output = result.output
+        suffix = ""
         if parts:
             suffix = "\n\n[LSP Lens]\n" + "\n".join(parts)
+        elif e.runners and not delta.failures:
+            suffix = f"\n\n[LSP] ✓ 0 new errors ({', '.join(e.runners)} · {e.duration_ms:.0f}ms)"
+        output = result.output
+        if suffix:
             output = (
                 output + suffix
                 if isinstance(output, str)

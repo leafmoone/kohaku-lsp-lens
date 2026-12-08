@@ -376,7 +376,11 @@ export const InspectorTab = defineComponent({
                     h("div", { class: "kll-tool-card__top" }, [
                       h("div", { class: "kll-tool-card__nameWrap" }, [
                         h("span", { class: ["kll-status-dot", `is-state-${stateKey}`] }),
-                        h("span", { class: "kll-tool-card__name" }, item.label || item.id),
+                        h(
+                          "span",
+                          { class: "kll-tool-card__name", title: item.label || item.id },
+                          item.label || item.id,
+                        ),
                       ]),
                       h(
                         "span",

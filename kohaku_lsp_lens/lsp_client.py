@@ -5,21 +5,90 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
 from time import perf_counter
 from typing import Any
+from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from kohakuterrarium.utils.logging import get_logger
+
+logger = get_logger(__name__)
+
 SERVERS = {
-    "python": "pyright-langserver",
-    "javascript": "typescript-language-server",
-    "typescript": "typescript-language-server",
-    "vue": "vue-language-server",
-    "rust": "rust-analyzer",
-    "go": "gopls",
+    "python": ("pyright-langserver", "basedpyright-langserver"),
+    "javascript": ("typescript-language-server", "vtsls"),
+    "typescript": ("typescript-language-server", "vtsls"),
+    "vue": ("vue-language-server",),
+    "rust": ("rust-analyzer",),
+    "go": ("gopls",),
 }
+SERVER_ARGS = {
+    "pyright-langserver": ["--stdio"],
+    "basedpyright-langserver": ["--stdio"],
+    "typescript-language-server": ["--stdio"],
+    "vtsls": ["--stdio"],
+    "vue-language-server": ["--stdio"],
+    "rust-analyzer": [],
+    "gopls": [],
+}
+INFERRED_JS_OPTIONS = {
+    "checkJs": True,
+    "allowJs": True,
+    "strict": False,
+    "noImplicitAny": False,
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "target": "es2024",
+    "jsx": "react-jsx",
+    "allowNonTsExtensions": True,
+    "allowSyntheticDefaultImports": True,
+    "resolveJsonModule": True,
+    "allowImportingTsExtensions": True,
+}
+
+
+def npm_modules(shim: Path) -> Path:
+    return (
+        shim.parent.parent
+        if shim.parent.name == ".bin"
+        else shim.parent / "node_modules"
+    )
+
+
+def tsserver_path(binary: str) -> Path | None:
+    shim = Path(binary)
+    roots = [npm_modules(shim), *shim.resolve().parents]
+    # The global tsc shim can live in a different prefix from the LSP shim.
+    if tsc := shutil.which("tsc"):
+        cli = Path(tsc)
+        roots.extend((npm_modules(cli), *cli.resolve().parents))
+    for root in roots:
+        sdk = root / "typescript/lib/tsserver.js"
+        if sdk.is_file():
+            return sdk
+    if npm := shutil.which("npm"):
+        try:
+            result = subprocess.run(
+                command(npm, ["root", "-g"]),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+                timeout=2,
+                cwd=shim.parent,
+            )
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            logger.warning("Cannot locate the global npm root", npm=npm, error=str(exc))
+        else:
+            root = Path(result.stdout.strip())
+            sdk = root / "typescript/lib/tsserver.js"
+            if root.is_absolute() and sdk.is_file():
+                return sdk
+    return None
 
 
 def command(binary: str, args: list[str]) -> list[str]:
@@ -28,17 +97,14 @@ def command(binary: str, args: list[str]) -> list[str]:
         return [binary, *args]
     packages = {
         "pyright-langserver": "pyright",
+        "basedpyright-langserver": "basedpyright",
+        "vtsls": "@vtsls/language-server",
         "tsc": "typescript",
         "vue-tsc": "vue-tsc",
         "vue-language-server": "@vue/language-server",
         "biome": "@biomejs/biome",
     }
-    parent = (
-        shim.parent.parent
-        if shim.parent.name == ".bin"
-        else shim.parent / "node_modules"
-    )
-    manifest = parent / packages.get(shim.stem, shim.stem) / "package.json"
+    manifest = npm_modules(shim) / packages.get(shim.stem, shim.stem) / "package.json"
     node = shutil.which("node")
     if not node or not manifest.is_file():
         raise OSError(f"Cannot launch Windows npm shim: {binary}")
@@ -50,11 +116,12 @@ def command(binary: str, args: list[str]) -> list[str]:
 
 
 def uri_path(uri: str) -> Path:
-    raw = (
-        re.sub(r"^(\/[a-zA-Z])%3[aA](?=/)", r"\1:", uri[7:])
-        if os.name == "nt"
-        else uri[7:]
-    )
+    parsed = urlsplit(uri)
+    raw = parsed.path
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        raw = f"//{parsed.netloc}{raw}"
+    elif os.name == "nt":
+        raw = re.sub(r"^(/[a-zA-Z])%3a(?=/)", r"\1:", raw, flags=re.IGNORECASE)
     return Path(url2pathname(raw))
 
 
@@ -84,6 +151,8 @@ def project_root(workspace_root: Path, path: Path, language: str) -> Path:
 class LspClient:
     def __init__(self, root: Path, binary: str):
         self.root, self.binary = root, binary
+        self.server = Path(binary).stem.lower()
+        self.inferred_js_configured = False
         self.process: asyncio.subprocess.Process | None = None
         self.transport: asyncio.SubprocessTransport | None = None
         self.reader: asyncio.Task | None = None
@@ -100,9 +169,18 @@ class LspClient:
         if self.process is not None:
             return
         loop = asyncio.get_running_loop()
-        program, *args = command(
-            self.binary, ["--stdio"] if "server" in Path(self.binary).stem else []
-        )
+        program, *args = command(self.binary, SERVER_ARGS[self.server])
+        options = {}
+        if self.server == "rust-analyzer":
+            options = {
+                "checkOnSave": False,
+                "cargo": {"buildScripts": {"enable": False}},
+                "procMacro": {"enable": False},
+            }
+        elif self.server == "typescript-language-server":
+            sdk = await asyncio.to_thread(tsserver_path, self.binary)
+            if sdk is not None:
+                options = {"tsserver": {"fallbackPath": str(sdk)}}
         transport, protocol = await loop.subprocess_exec(
             lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=65536, loop=loop),
             program,
@@ -120,17 +198,7 @@ class LspClient:
             {
                 "processId": None,
                 "rootUri": self.root.as_uri(),
-                **(
-                    {
-                        "initializationOptions": {
-                            "checkOnSave": False,
-                            "cargo": {"buildScripts": {"enable": False}},
-                            "procMacro": {"enable": False},
-                        }
-                    }
-                    if Path(self.binary).stem == "rust-analyzer"
-                    else {}
-                ),
+                **({"initializationOptions": options} if options else {}),
                 "workspaceFolders": [
                     {"uri": self.root.as_uri(), "name": self.root.name}
                 ],
@@ -139,7 +207,11 @@ class LspClient:
                         "publishDiagnostics": {"versionSupport": True},
                         "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
                     },
-                    "workspace": {"configuration": True, "workspaceFolders": True},
+                    "workspace": {
+                        "configuration": True,
+                        "workspaceFolders": True,
+                        "workspaceEdit": {"documentChanges": True},
+                    },
                 },
             },
         )
@@ -216,18 +288,32 @@ class LspClient:
                     )
             self.changed.set()
 
+    async def tsserver_request(self, name: str, args: dict) -> dict:
+        response = await self.request(
+            "workspace/executeCommand",
+            {"command": "typescript.tsserverRequest", "arguments": [name, args]},
+        )
+        if not isinstance(response, dict) or response.get("success") is not True:
+            raise LspError(f"tsserver {name} failed: {response!r}")
+        return response
+
     async def update(self, path: Path, language: str, text: str) -> tuple[str, int]:
+        if (
+            self.server == "typescript-language-server"
+            and language == "javascript"
+            and not self.inferred_js_configured
+        ):
+            await self.tsserver_request(
+                "compilerOptionsForInferredProjects", {"options": INFERRED_JS_OPTIONS}
+            )
+            self.inferred_js_configured = True
         uri = path.as_uri()
         if language == "python":
             # Lens reads from disk, not unsaved buffers. Retain one overlay so
             # Pyright does not mix types from disk with stale open dependencies.
             for previous in tuple(self.documents):
                 if previous != uri:
-                    self.documents.pop(previous)
-                    self.diagnostics.pop(uri_key(previous), None)
-                    await self.notify(
-                        "textDocument/didClose", {"textDocument": {"uri": previous}}
-                    )
+                    await self.close_document(previous)
         old = self.documents.get(uri)
         if old and old[1] == text:
             return uri, old[0]
@@ -262,9 +348,34 @@ class LspClient:
             )
         return uri, version
 
+    async def close_document(self, uri: str) -> None:
+        self.documents.pop(uri)
+        self.diagnostics.pop(uri_key(uri), None)
+        await self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+
+    async def refresh_open(self, language: str, paths: set[Path] | None) -> None:
+        for uri in tuple(self.documents):
+            path = uri_path(uri)
+            if paths is not None and path not in paths:
+                continue
+            if path.is_file():
+                await self.update(path, language, path.read_bytes().decode("utf-8-sig"))
+            else:
+                await self.close_document(uri)
+
     async def check(self, path: Path, language: str, text: str) -> list[dict]:
         start = perf_counter()
         uri, version = await self.update(path, language, text)
+        if self.server == "typescript-language-server":
+            rows = []
+            for name in ("syntacticDiagnosticsSync", "semanticDiagnosticsSync"):
+                response = await self.tsserver_request(name, {"file": str(path)})
+                body = response.get("body")
+                if not isinstance(body, list):
+                    raise LspError(f"tsserver {name} returned no diagnostic list")
+                rows.extend(tsserver_diagnostic(row) for row in body)
+            self.last_latency_ms = (perf_counter() - start) * 1000
+            return rows
         uri = uri_key(uri)
         while True:
             self.changed.clear()
@@ -303,7 +414,22 @@ class LspClient:
         self.transport = None
 
 
-type PoolKey = tuple[Path, str] | tuple[Path, str, str]
+def tsserver_diagnostic(row: dict) -> dict:
+    def position(value: dict) -> dict[str, int]:
+        return {"line": value["line"] - 1, "character": value["offset"] - 1}
+
+    return {
+        "range": {"start": position(row["start"]), "end": position(row["end"])},
+        "severity": {"error": 1, "warning": 2, "message": 3, "suggestion": 4}[
+            row["category"]
+        ],
+        "source": row.get("source") or "ts",
+        "code": row["code"],
+        "message": row["text"],
+    }
+
+
+type PoolKey = tuple[Path, str, str]
 
 
 class LspPool:
@@ -329,9 +455,7 @@ class LspPool:
                 root = project_root(workspace, path, language)
             if not (root / "Cargo.toml").is_file():
                 raise LspError("No Cargo.toml found inside the workspace")
-        key: PoolKey = (
-            (root, language, binary) if language == "rust" else (root, language)
-        )
+        key = (root, language, binary)
         if None in self.stopping or workspace in self.stopping:
             raise LspError("Language servers are stopping for this workspace")
         if key not in self.clients:
@@ -368,6 +492,9 @@ class LspPool:
             await client.start()
             if operation == "diagnostics" and path is not None:
                 return await client.check(path, key[1], text)
+            if operation == "textDocument/rename":
+                # Rename ranges must refer to disk, including other open buffers.
+                await client.refresh_open(key[1], None)
             if path is not None:
                 await client.update(path, key[1], text)
             start = perf_counter()
@@ -406,6 +533,16 @@ class LspPool:
             self.clients.pop(key)
             self.owners.pop(key, None)
             return True
+
+    async def refresh_workspace(
+        self, root: Path, paths: set[Path], timeout: float
+    ) -> None:
+        async with asyncio.timeout(timeout):
+            for key, client in tuple(self.clients.items()):
+                if root in self.owners.get(key, ()):
+                    async with client.lock:
+                        if self.clients.get(key) is client:
+                            await client.refresh_open(key[1], paths)
 
     async def stop_workspace(self, root: Path) -> int:
         return await self._stop(root)

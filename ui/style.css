@@ -542,7 +542,7 @@ html.dark .kll-btn--primary {
 
 .kll-toolchain-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
   gap: 10px;
 }
 
@@ -1107,6 +1107,12 @@ html.dark .kll-btn--primary {
   border-color: var(--kll-border-strong);
   background: color-mix(in srgb, var(--kll-accent) 9%, var(--kll-surface-alt));
   color: var(--kll-text);
+}
+
+.kll-tool-badge.is-tool-lsp-rename {
+  border-color: color-mix(in srgb, var(--kll-accent) 36%, var(--kll-warn-border));
+  background: color-mix(in srgb, var(--kll-accent) 11%, var(--kll-warn-bg));
+  color: var(--kll-warn);
 }
 
 /* Settings section */

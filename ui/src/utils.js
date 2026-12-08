@@ -137,6 +137,7 @@ export function classifyEventTool(toolName) {
   if (name === "lsp_outline") return "lsp-outline"
   if (name === "lsp_read_symbol") return "lsp-read"
   if (name === "lsp_navigation") return "lsp-nav"
+  if (name === "lsp_rename") return "lsp-rename"
   if (name.startsWith("lsp_")) return "lsp-other"
   if (name === "write" || name === "multi_edit" || name === "edit" || name === "patch") {
     return "edit"

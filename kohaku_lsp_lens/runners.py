@@ -18,7 +18,7 @@ from time import monotonic, perf_counter
 
 import yaml
 
-from .lsp_client import SERVERS, LspError, LspPool, command, project_root
+from .lsp_client import SERVER_ARGS, SERVERS, LspError, LspPool, command, project_root
 from .models import DiagnosticItem, Severity, ToolchainItem
 
 LANG = {
@@ -188,6 +188,15 @@ def binary(root: Path, name: str) -> str | None:
     return shutil.which(name, path=os.pathsep.join(map(str, dirs))) or shutil.which(
         name
     )
+
+
+def select_server(
+    root: Path, cwd: Path, language: str
+) -> tuple[str | None, str | None]:
+    for name in SERVERS.get(language, ()):
+        if exe := binary(root, name) or (binary(cwd, name) if cwd != root else None):
+            return name, str(Path(exe).absolute())
+    return None, None
 
 
 def item(
@@ -642,13 +651,10 @@ async def check_in_scan(
         runners.append(BUILTINS[language])
         diagnostics = syntax(root, path, language, text)
     if not diagnostics:
-        server = SERVERS.get(language)
         cwd = project_root(root, path, language)
         has_manifest = language != "rust" or (cwd / "Cargo.toml").is_file()
-        lsp = (
-            (binary(root, server) or binary(cwd, server))
-            if server and has_manifest
-            else None
+        server, lsp = (
+            select_server(root, cwd, language) if has_manifest else (None, None)
         )
         names = {
             "python": ["ruff"] + ([] if lsp else ["pyright"]),
@@ -714,8 +720,8 @@ async def check_in_scan(
 
 
 _TOOLS = CLI | {
-    name: [lang for lang, server in SERVERS.items() if server == name]
-    for name in set(SERVERS.values())
+    name: [lang for lang, servers in SERVERS.items() if name in servers]
+    for name in SERVER_ARGS
 }
 
 
@@ -773,7 +779,7 @@ def toolchain(
             (
                 c
                 for key, c in pool.clients.items()
-                if env.root in pool.owners.get(key, ()) and SERVERS.get(key[1]) == name
+                if env.root in pool.owners.get(key, ()) and c.server == name
             ),
             None,
         )
@@ -784,7 +790,7 @@ def toolchain(
             ToolchainItem(
                 id=name,
                 label=name,
-                kind="lsp" if name in SERVERS.values() else "linter",
+                kind="lsp" if name in SERVER_ARGS else "linter",
                 languages=languages,
                 available=bool(exe),
                 binary_path=exe,

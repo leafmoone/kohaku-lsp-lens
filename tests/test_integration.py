@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from kohakuterrarium.api.auth.config import AuthConfig
 from kohakuterrarium.builtins.tool_catalog import get_builtin_tool
 from kohakuterrarium.builtins.tools.files.multi_edit import MultiEditTool
+from kohakuterrarium.builtins.tools.files.read import ReadTool
 from kohakuterrarium.builtins.tools.files.write import WriteTool
 from kohakuterrarium.modules.plugin.base import PluginBlockError, PluginContext
 from kohakuterrarium.modules.plugin.manager.manager import PluginManager
@@ -48,7 +50,7 @@ def test_pyright_real(tmp_path):
                 d.severity == "error" and d.line == 3 and d.column == 14
                 for d in diag.diagnostics
             )
-            client = pool.clients[tmp_path, "python"]
+            client = pool.clients[tmp_path, "python", exe]
             proc = client.process
             assert proc and proc.returncode is None
             for method in ("definition", "references", "hover"):
@@ -86,7 +88,7 @@ def test_pyright_real(tmp_path):
             clean = await check_file(pool, tmp_path, path, 8, False)
             assert not clean.failures and not clean.diagnostics
             assert (
-                pool.clients[tmp_path, "python"].process is proc
+                pool.clients[tmp_path, "python", exe].process is proc
                 and client.documents[path.as_uri()][0] == 2
             )
         finally:
@@ -145,6 +147,7 @@ def test_kt_hooks_real(tmp_path, monkeypatch):
                 "lsp_outline",
                 "lsp_read_symbol",
                 "lsp_navigation",
+                "lsp_rename",
             }
             status = await call(
                 WriteTool(), {"path": "main.py", "content": 'answer: int = "wrong"\n'}
@@ -182,6 +185,10 @@ def test_kt_hooks_real(tmp_path, monkeypatch):
             assert (root / "main.py").read_text(encoding="utf-8") == "answer: int = 4\n"
             retry = await call(MultiEditTool(), args)
             assert retry.success and retry.metadata["lsp_lens"]["outcome"] == "ok"
+            assert re.fullmatch(
+                r"\[LSP\] ✓ 0 new errors \(.*pyright-langserver.* · \d+ms\)",
+                retry.get_text_output().splitlines()[-1],
+            )
             assert BROKER.workspace(root).checked == stats.checked_edits_total + 2
 
             ctx.path_guard = PathBoundaryGuard(boundary, mode="block")
@@ -244,16 +251,15 @@ def test_symbols(tmp_path, monkeypatch):
             for path, span in [("one.py", (2, 5)), ("two.js", (2, 4))]:
                 tree = await LensTool("lsp_outline").execute({"path": path}, ctx)
                 assert tree.success and isinstance(tree.output, str), tree
-                symbol = json.loads(tree.output)["symbols"][0]["children"][0]
-                assert (
-                    symbol["qualname"] == "A.render"
-                    and (symbol["start_line"], symbol["end_line"]) == span
+                assert tree.output.startswith(f"{path} (")
+                assert re.search(
+                    rf"^L{span[0]}-{span[1]} [\w ]+ A\.render — .+$",
+                    tree.output,
+                    re.MULTILINE,
                 )
                 if path.endswith(".py"):
                     assert (
-                        "-> str" in symbol["signature"]
-                        and symbol["decorators"] == ["@staticmethod"]
-                        and symbol["doc"] == "Render a value."
+                        "-> str" in tree.output and "Render a value." not in tree.output
                     )
                 body = await LensTool("lsp_read_symbol").execute(
                     {"path": path, "symbol": "A.render"}, ctx
@@ -263,6 +269,106 @@ def test_symbols(tmp_path, monkeypatch):
                     and "return" in body.output
                     and "class A" not in body.output
                 )
+            sections = await LensTool("lsp_read_symbol").execute(
+                {"path": "one.py", "symbols": ["B", "A.render"]}, ctx
+            )
+            assert sections.success and isinstance(sections.output, str)
+            assert sections.output.index("7: class B:") < sections.output.index(
+                "2:     @staticmethod"
+            )
+            hover = await LensTool("lsp_navigation").execute(
+                {"path": "caller.py", "line": 3, "column": 9, "action": "hover"}, ctx
+            )
+            assert hover.success and "caller.py:3:9  value = Painter()" in hover.output
+            assert "class " in hover.output and "```" not in hover.output
+        finally:
+            await BROKER.pool.stop_all()
+
+    asyncio.run(run())
+
+
+def test_typescript_language_server_real(tmp_path, monkeypatch):
+    monkeypatch.setenv("KT_CONFIG_DIR", str(tmp_path / "config"))
+    assert binary(tmp_path, "typescript-language-server"), (
+        "Install typescript-language-server and TypeScript"
+    )
+    source = tmp_path / "one.js"
+    caller = tmp_path / "two.js"
+    bad = "export function sample(x) { return missing + x; }\r\n"
+    clean = bad.replace("missing + ", "")
+    source.write_bytes(bad.encode())
+    usage = 'import { sample } from "./one.js";\r\nconst tag = "🦖"; sample(tag);\r\n'
+    shifted = "// shifted on disk\r\n" + usage
+    caller.write_bytes(usage.encode())
+
+    async def run():
+        ctx = ToolContext(
+            agent_name="coder",
+            session=None,
+            working_dir=tmp_path,
+            file_read_state=FileReadState(),
+        )
+        try:
+            scan = LensTool("lsp_diagnostics")
+            initial = await scan.execute({"paths": ["one.js"]}, ctx)
+            assert initial.success and "1 errors, 0 warnings" in initial.output, initial
+            assert (
+                "[error typescript-language-server/2304] Cannot find name 'missing'."
+                in initial.output
+            )
+            assert (
+                f"\n  {bad.strip()}" in initial.output
+                and "/7006]" not in initial.output
+            )
+            source.write_bytes(clean.encode())
+            updated = await scan.execute({"paths": ["one.js"]}, ctx)
+            assert updated.success and "0 errors, 0 warnings" in updated.output, updated
+            assert "check-incomplete" not in updated.output
+            client = next(c for c in BROKER.pool.clients.values() if c.root == tmp_path)
+            assert client.documents[source.as_uri()][0] == 2
+
+            caller_check = await scan.execute({"paths": ["two.js"]}, ctx)
+            assert (
+                caller_check.success and "0 errors, 0 warnings" in caller_check.output
+            )
+            caller.write_bytes(shifted.encode())
+            tool = LensTool("lsp_rename")
+            args = {
+                "path": "one.js",
+                "line": 1,
+                "column": 17,
+                "new_name": "formatValue",
+            }
+            preview = await tool.execute({**args, "apply": False}, ctx)
+            assert preview.success and "3 edits in 2 files" in preview.output, preview
+            assert "one.js:1  sample -> formatValue" in preview.output
+            assert "two.js:3  sample -> formatValue" in preview.output
+            assert (
+                source.read_bytes() == clean.encode()
+                and caller.read_bytes() == shifted.encode()
+            )
+            assert (await ReadTool().execute({"path": "one.js"}, ctx)).success
+            denied = await tool.execute({**args, "apply": True}, ctx)
+            assert not denied.success and "two.js" in str(denied.error)
+            assert (
+                source.read_bytes() == clean.encode()
+                and caller.read_bytes() == shifted.encode()
+            )
+            assert (await ReadTool().execute({"path": "two.js"}, ctx)).success
+            applied = await tool.execute({**args, "apply": True}, ctx)
+            assert applied.success and applied.get_text_output().startswith(
+                "Applied 3 edits in 2 files"
+            ), applied
+            assert (
+                "check-incomplete" not in applied.output
+                and "0 errors, 0 warnings" in applied.output
+            )
+            assert (
+                source.read_bytes() == clean.replace("sample", "formatValue").encode()
+            )
+            assert (
+                caller.read_bytes() == shifted.replace("sample", "formatValue").encode()
+            )
         finally:
             await BROKER.pool.stop_all()
 

@@ -1,5 +1,4 @@
 import asyncio
-import json
 from pathlib import Path
 
 import pytest
@@ -16,7 +15,7 @@ from kohakuterrarium.utils.file.guard import FileReadState, PathBoundaryGuard
 from kohaku_lsp_lens.broker import BROKER
 from kohaku_lsp_lens.plugin import LspLensPlugin
 from kohaku_lsp_lens.routes import router
-from kohaku_lsp_lens.runners import resolve_target
+from kohaku_lsp_lens.runners import resolve_target, select_server
 from kohaku_lsp_lens.tools import LensTool
 
 
@@ -127,43 +126,36 @@ def test_cross_repository_session(tmp_path, monkeypatch):
                 assert r.success, r.error
                 return r.get_text_output()
 
-            result = json.loads(
-                await call("lsp_diagnostics", {"paths": [str(other), str(src)]})
-            )
-            assert (
-                result["scanned_files"] == 4
-                and result["workspace"] == str(other)
-                and result["error_count"] == 1
-            )
+            result = await call("lsp_diagnostics", {"paths": [str(other), str(src)]})
+            assert result.startswith(f"{other} · 4 files · 1 errors, 0 warnings · ")
+            assert "same.json:1:2 [error " in result
             before = BROKER.workspace(other).checked
-            assert json.loads(await call("lsp_outline", {"path": str(src)}))[
-                "workspace"
-            ] == str(other)
+            assert (await call("lsp_outline", {"path": str(src)})).startswith(
+                "mod.py (python-ast, 4 lines)\nL1-2 function sample — def sample() -> int"
+            )
             assert "return 3" in await call(
                 "lsp_read_symbol", {"path": str(src), "symbol": "sample"}
             )
-            assert json.loads(
-                await call(
-                    "lsp_navigation",
-                    {"action": "definition", "path": str(src), "line": 4, "column": 10},
-                )
-            )["results"]
-            mixed = json.loads(
-                await call(
-                    "lsp_diagnostics",
-                    {"paths": ["same.json", str(other / "same.json")]},
-                )
+            definition = await call(
+                "lsp_navigation",
+                {"action": "definition", "path": str(src), "line": 4, "column": 10},
             )
-            assert mixed["workspace"] == "__all__" and mixed["scanned_files"] == 2
-            assert {Path(d["path"]) for d in mixed["diagnostics"]} == {
-                home / "same.json",
-                other / "same.json",
-            }
+            assert "mod.py:1:5  def sample() -> int:" in definition
+            mixed = await call(
+                "lsp_diagnostics", {"paths": ["same.json", str(other / "same.json")]}
+            )
+            assert mixed.startswith("Multiple workspaces · 2 files · 2 errors,")
+            for project in (home, other):
+                assert f"{(project / 'same.json').as_posix()}:1:2 [error " in mixed
             # The four read tools did not acknowledge any new path on behalf of an edit.
             assert guard._warned_paths == {str(path)}
             ws = BROKER.workspace(other)
             assert ws.checked == before + 4 and ws.caught == ws.fixed == 1
-            assert {e.tool_name for e in ws.events} == {"write", "multi_edit", *tools}
+            assert {e.tool_name for e in ws.events} == {
+                "write",
+                "multi_edit",
+                *(name for name in tools if name != "lsp_rename"),
+            }
             assert all(
                 e.session_id == "global-test"
                 and e.agent_name == "child"
@@ -257,7 +249,10 @@ def test_shared_root_detach_during_scan(tmp_path, monkeypatch):
             assert (
                 await tools["lsp_outline"].execute({"path": str(file)}, ctx)
             ).success
-            client = BROKER.pool.clients[root, "python"]
+            _, exe = select_server(root, root, "python")
+            assert exe
+            key = (root, "python", exe)
+            client = BROKER.pool.clients[key]
             ws = BROKER.workspace(root)
             before = ws.checked
             async with client.lock:
@@ -279,7 +274,7 @@ def test_shared_root_detach_during_scan(tmp_path, monkeypatch):
         finally:
             await first.on_unload()
             await second.on_unload()
-        assert not ws.bindings() and (root, "python") not in BROKER.pool.clients
+        assert not ws.bindings() and key not in BROKER.pool.clients
 
     asyncio.run(run())
 
@@ -295,7 +290,9 @@ def test_empty_directory_and_failure(tmp_path, monkeypatch):
     async def run():
         empty = await LensTool("lsp_diagnostics").execute({"paths": [str(other)]}, ctx)
         assert (
-            empty.success and json.loads(empty.get_text_output())["scanned_files"] == 0
+            empty.success
+            and " · 0 files · 0 errors, 0 warnings · no runners · "
+            in empty.get_text_output()
         )
         fail = await LensTool("lsp_outline").execute(
             {"path": str(other / "missing.py")}, ctx

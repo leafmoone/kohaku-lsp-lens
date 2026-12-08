@@ -1,8 +1,13 @@
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import ClassVar
 
+from kohakuterrarium.builtins.tools.files.edit import (
+    check_edit_guards,
+    update_edit_read_state,
+)
 from kohakuterrarium.llm.base import ToolSchema
 from kohakuterrarium.modules.tool.base import (
     BaseTool,
@@ -13,22 +18,31 @@ from kohakuterrarium.modules.tool.base import (
 
 from .access import agent_target
 from .broker import BROKER, Binding
+from .lsp_client import LspError, uri_path
 from .models import (
     DiagnosticsArgs,
     NavigationArgs,
     OutlineArgs,
+    OutlineResponse,
     ReadArgs,
+    RenameArgs,
+    ScanResponse,
 )
-from .symbols import navigation, outline, read_symbol
+from .symbols import flatten, navigation, outline, read_symbol, rename, utf16_column
 
 DOCS = {
     "lsp_diagnostics": "Scan files or directories across local projects (absolute or relative to working_dir; omit for working_dir); severity: all, error, warning. Incomplete checks are flagged separately.",
     "lsp_outline": "Pass path to list qualified symbols, signatures and line ranges without reading the whole file.",
-    "lsp_read_symbol": "Pass path and a qualified symbol such as Class.method; reads just that symbol with line numbers.",
+    "lsp_read_symbol": "Pass path and either symbol or an ordered list of symbols, such as Class.method. Returns only their source with line numbers.",
     "lsp_navigation": "Use action definition, references, hover or workspace_symbol. Position actions require path, line and column (1-based); workspace_symbol uses query and optional path to select language.",
+    "lsp_rename": "Rename a symbol across its workspace. Pass path, 1-based line and column, new_name, and apply=false to preview or apply=true to write and re-check. Read affected files before applying.",
 }
 ARGS = dict(
-    zip(DOCS, (DiagnosticsArgs, OutlineArgs, ReadArgs, NavigationArgs), strict=True)
+    zip(
+        DOCS,
+        (DiagnosticsArgs, OutlineArgs, ReadArgs, NavigationArgs, RenameArgs),
+        strict=True,
+    )
 )
 
 
@@ -67,6 +81,156 @@ def tool_args(name: str, args: dict) -> dict:
         if name == "lsp_diagnostics":
             return {"paths": [content]} if content else {}
     return values
+
+
+def single_line(text: str) -> str:
+    return " ".join(part.strip() for part in text.splitlines() if part.strip())
+
+
+def diagnostics_text(result: ScanResponse) -> list[str]:
+    workspace = (
+        result.workspace if result.workspace != "__all__" else "Multiple workspaces"
+    )
+    runners = ", ".join(result.runners) or "no runners"
+    output = [
+        (
+            f"{workspace} · {result.scanned_files} files · {result.error_count} errors, "
+            f"{result.warning_count} warnings · {runners} · {result.duration_ms:.0f}ms"
+        )
+    ]
+    rows = result.diagnostics
+    if len(rows) > 80:
+        rows = sorted(
+            rows,
+            key=lambda d: (
+                d.code != "check-incomplete",
+                not d.is_new,
+                d.severity != "error",
+                d.path,
+                d.line,
+            ),
+        )[:80]
+    for d in rows:
+        output.append(
+            f"{d.path}:{d.line}:{d.column} [{d.severity} {d.source}/{d.code or '-'}] {single_line(d.message)}"
+        )
+        if source := d.line_text.strip():
+            output.append(f"  {source}")
+    if omitted := len(result.diagnostics) - len(rows):
+        hidden_incomplete = sum(
+            d.code == "check-incomplete" for d in result.diagnostics
+        ) - sum(d.code == "check-incomplete" for d in rows)
+        note = (
+            f" (including {hidden_incomplete} check-incomplete)"
+            if hidden_incomplete
+            else ""
+        )
+        output.append(f"… {omitted} diagnostics omitted{note}")
+    return output
+
+
+def outline_text(tree: OutlineResponse) -> list[str]:
+    return [
+        f"{tree.path} ({tree.source_engine}, {tree.line_count} lines)",
+        *(
+            f"L{s.start_line}-{s.end_line} {s.kind} {s.qualname} — {single_line(s.signature)}"
+            for s in flatten(tree.symbols)
+        ),
+    ]
+
+
+def hover_text(contents: str | dict | list | None) -> str:
+    parts = contents if isinstance(contents, list) else [contents]
+    return "\n\n".join(
+        re.sub(
+            r"(?m)^[ \t]*```[^\n]*\n?",
+            "",
+            part if isinstance(part, str) else part["value"],
+        ).strip()
+        for part in parts
+        if part
+    )
+
+
+def navigation_text(
+    root: Path, path: Path, args: NavigationArgs, result: dict
+) -> list[str]:
+    output = [f"{args.action} ({result['source_engine']})"]
+    if error := result.get("lsp_error"):
+        output.append(f"LSP incomplete: {single_line(error)}")
+    payload = result["results"]
+    if not payload:
+        return [*output, "No results"]
+    if args.action == "hover" and isinstance(payload, dict):
+        rows = [
+            {
+                "path": path.relative_to(root).as_posix(),
+                "line": args.line,
+                "column": args.column,
+            }
+        ]
+    else:
+        rows = payload if isinstance(payload, list) else [payload]
+    sources: dict[Path, list[str]] = {}
+    for row in rows:
+        location = row.get("location", row)
+        uri = location.get("targetUri") or location.get("uri")
+        target = (
+            (uri_path(uri) if uri.startswith("file://") else None)
+            if uri
+            else root / row["path"]
+        )
+        span = (
+            location.get("targetSelectionRange")
+            or location.get("targetRange")
+            or location.get("range")
+        )
+        start = span["start"] if span else None
+        line = start["line"] + 1 if start else location.get("line")
+        column = start["character"] + 1 if start else location.get("column")
+        label = target.as_posix() if target is not None else uri
+        preview = ""
+        if (
+            target is not None
+            and target.is_relative_to(root)
+            and (target := target.resolve()).is_relative_to(root)
+        ):
+            label = target.relative_to(root).as_posix()
+            if line is not None:
+                if target not in sources:
+                    try:
+                        sources[target] = target.read_text(
+                            encoding="utf-8-sig"
+                        ).splitlines()
+                    except (OSError, UnicodeError) as exc:
+                        sources[target] = []
+                        output.append(
+                            f"Source preview unavailable for {label}: {single_line(str(exc))}"
+                        )
+                lines = sources[target]
+                if 0 < line <= len(lines):
+                    source = lines[line - 1]
+                    preview = source.strip()
+                    if (
+                        start
+                        and start["character"] <= len(source.encode("utf-16-le")) // 2
+                    ):
+                        column = utf16_column(source, start["character"]) + 1
+        else:
+            label = f"{label} (external)"
+        if line is not None:
+            label += f":{line}:{column}"
+        detail = preview or row.get("name") or row.get("signature", "")
+        output.append(f"{label}  {single_line(detail)}".rstrip())
+        if args.action == "hover":
+            detail = (
+                hover_text(payload.get("contents"))
+                if isinstance(payload, dict)
+                else row.get("signature", "")
+            )
+            if detail and single_line(detail) != preview:
+                output.append(detail)
+    return output
 
 
 class LensTool(BaseTool):
@@ -140,44 +304,67 @@ class LensTool(BaseTool):
                 data.severity,
                 timeout,
             )
-            rows = result.diagnostics
-            if len(rows) > 80:
-                top = sorted(
-                    rows,
-                    key=lambda d: (not d.is_new, d.severity != "error", d.path, d.line),
-                )[:80]
-                output = json.dumps(
-                    result.model_dump(mode="json", exclude={"diagnostics"})
-                    | {
-                        "diagnostics": [d.model_dump(mode="json") for d in top],
-                        "total_returned": len(top),
-                        "omitted_diagnostics": len(rows) - len(top),
-                        "incomplete_checks": sum(
-                            d.code == "check-incomplete" for d in rows
-                        ),
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-            else:
-                output = result.model_dump_json()
+            output = "\n".join(diagnostics_text(result))
         else:
             project, path = agent_target(root, data.path, context)
             binding = self._binding(project, context)
             if isinstance(data, ReadArgs):
+                names = [data.symbol] if data.symbol is not None else data.symbols
+                assert names is not None
                 output = await read_symbol(
-                    BROKER.pool, binding, str(path), data.symbol, timeout
+                    BROKER.pool, binding, str(path), names, timeout
                 )
+            elif isinstance(data, RenameArgs):
+                edits = await rename(BROKER.pool, binding, path, data, timeout)
+                total = sum(len(file.edits) for file in edits)
+                if not total:
+                    output = "No rename edits returned."
+                elif not data.apply:
+                    lines = [f"Rename preview: {total} edits in {len(edits)} files"]
+                    for file in edits:
+                        rel = file.path.relative_to(project).as_posix()
+                        lines.extend(
+                            f"{rel}:{e.line}  {single_line(e.old) or '(empty)'} -> {single_line(e.new) or '(empty)'}"
+                            for e in file.edits
+                        )
+                    output = "\n".join(lines)
+                else:
+                    for file in edits:
+                        if blocked := check_edit_guards(file.path, context):
+                            return blocked
+                    for file in edits:
+                        file.path.write_bytes(file.content)
+                        update_edit_read_state(file.path, context)
+                    notes = []
+                    try:
+                        await BROKER.pool.refresh_workspace(
+                            project, {file.path for file in edits}, timeout
+                        )
+                    except (LspError, OSError, TimeoutError) as exc:
+                        notes.append(
+                            f"check-incomplete: Could not sync open files: {exc or type(exc).__name__}"
+                        )
+                    check = await BROKER.scan_bound(
+                        [(binding, file.path) for file in edits], "all", timeout
+                    )
+                    output = "\n".join(
+                        [
+                            f"Applied {total} edits in {len(edits)} files",
+                            *(
+                                f"{file.path.relative_to(project).as_posix()} · {len(file.edits)} edits"
+                                for file in edits
+                            ),
+                            *notes,
+                            *diagnostics_text(check),
+                        ]
+                    )
             elif isinstance(data, OutlineArgs):
-                output = (
-                    await outline(BROKER.pool, binding, str(path), timeout)
-                ).model_dump_json()
+                tree = await outline(BROKER.pool, binding, str(path), timeout)
+                output = "\n".join(outline_text(tree))
             else:
                 args_at_root = data.model_copy(
                     update={"path": str(path) if data.path else None}
                 )
-                output = json.dumps(
-                    await navigation(BROKER.pool, binding, args_at_root, timeout),
-                    ensure_ascii=False,
-                )
+                result = await navigation(BROKER.pool, binding, args_at_root, timeout)
+                output = "\n".join(navigation_text(project, path, args_at_root, result))
         return ToolResult(output=output, exit_code=0)
