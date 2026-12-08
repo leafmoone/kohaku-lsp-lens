@@ -308,7 +308,7 @@ class LspLensPlugin(BasePlugin):
             messages = [
                 f"{b.root}: {render(d)}"
                 for b in sorted(selected, key=lambda b: str(b.root))
-                for d in BROKER.blockers(b)
+                for d in await BROKER.refresh_blockers(b, settings.timeout_ms / 1000)
             ]
             if messages:
                 raise PluginBlockError(

@@ -14,7 +14,7 @@ from kohakuterrarium.builtins.tools.files.read import ReadTool
 from kohakuterrarium.builtins.tools.files.write import WriteTool
 from kohakuterrarium.modules.plugin.base import PluginBlockError, PluginContext
 from kohakuterrarium.modules.plugin.manager.manager import PluginManager
-from kohakuterrarium.modules.tool.base import ToolContext
+from kohakuterrarium.modules.tool.base import ToolContext, ToolResult
 from kohakuterrarium.packages.manifest import _validate_package
 from kohakuterrarium.packages.slots.ui import parse_ui_slot
 from kohakuterrarium.utils.file.guard import FileReadState, PathBoundaryGuard
@@ -434,3 +434,45 @@ def test_routes_and_manifest(tmp_path, monkeypatch):
         )["base_config"]
         == "@kt-biome/creatures/swe"
     )
+
+
+def test_cross_file_blocker_clears_on_scan_and_commit_guard(tmp_path):
+    async def run():
+        ws = tmp_path / "pkg"
+        ws.mkdir()
+        (ws / "__init__.py").write_text("", encoding="utf-8")
+        consumer = ws / "consumer.py"
+        consumer.write_text("VALUE = 1\n", encoding="utf-8")
+        plugin = LspLensPlugin()
+        context = PluginContext(agent_name="coder", working_dir=ws, session_id="s-cross")
+        tool_context = ToolContext(session=None, working_dir=ws, agent_name="coder")
+        try:
+            await plugin.on_load(context)
+            await plugin.pre_tool_execute(
+                {"path": "consumer.py"},
+                tool_name="write",
+                context=tool_context,
+                job_id="j1",
+            )
+            consumer.write_text("from .helper import VALUE\n", encoding="utf-8")
+            post = await plugin.post_tool_execute(
+                ToolResult(output="wrote"),
+                tool_name="write",
+                context=tool_context,
+                job_id="j1",
+            )
+            assert post is not None and "STOP" in str(post.output)
+            assert plugin.binding is not None and BROKER.blockers(plugin.binding)
+
+            # Creating helper.py resolves consumer.py without touching consumer.py again.
+            (ws / "helper.py").write_text("VALUE = 2\n", encoding="utf-8")
+            await plugin.pre_tool_execute(
+                {"command": "git commit -m ok"},
+                tool_name="bash",
+                context=tool_context,
+            )
+            assert not BROKER.blockers(plugin.binding)
+        finally:
+            await plugin.on_unload()
+
+    asyncio.run(run())

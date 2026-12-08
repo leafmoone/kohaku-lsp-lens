@@ -133,6 +133,31 @@ class Workspace:
         return [*self.members.values(), *self.observers.values()]
 
 
+def _reconcile_file_introduced(ws: Workspace, rel: str, check: Check) -> int:
+    available = Counter(
+        fingerprint(d) for d in check.diagnostics if d.severity == "error"
+    )
+    resolved = 0
+    for key in [k for k in ws.introduced if k[1] == rel]:
+        remaining = Counter(available)
+        kept = []
+        for d in ws.introduced.get(key, []):
+            f = fingerprint(d)
+            if remaining[f]:
+                remaining[f] -= 1
+                kept.append(
+                    next(x for x in check.diagnostics if fingerprint(x) == f)
+                )
+            elif d.source in check.failures or d.source not in check.runners:
+                kept.append(d)
+            else:
+                resolved += 1
+        ws.introduced[key] = kept
+    if resolved:
+        ws.fixed += resolved
+    return resolved
+
+
 @dataclass(frozen=True, slots=True)
 class Delta:
     event: EditCheckEvent
@@ -241,6 +266,34 @@ class Broker:
             if session == binding.session
             for d in rows
         ]
+
+    async def refresh_blockers(
+        self, binding: Binding, timeout: float
+    ) -> list[DiagnosticItem]:
+        current = self.blockers(binding)
+        if not current:
+            return []
+        ws = self.workspace(binding.root)
+        existing_paths = {
+            binding.root / rel
+            for rel in {d.path for d in current}
+            if (binding.root / rel).is_file()
+        }
+        if existing_paths:
+            await self.pool.invalidate_files(binding.root, existing_paths, timeout)
+        for rel in sorted({d.path for d in current}):
+            path = binding.root / rel
+            if not path.is_file():
+                for key in [k for k in ws.introduced if k[1] == rel]:
+                    ws.introduced[key] = []
+                ws.diagnostics.pop(rel, None)
+                ws.failures.pop(rel, None)
+                continue
+            check = await self.check(binding.root, path, timeout, False)
+            _reconcile_file_introduced(ws, rel, check)
+            ws.diagnostics[rel] = check.diagnostics + incomplete(rel, check.failures)
+            ws.failures[rel] = check.failures
+        return self.blockers(binding)
 
     def _status_inputs(
         self, root: Path | str | None, recent: Path | None
@@ -520,6 +573,8 @@ class Broker:
                     rel = path.relative_to(root).as_posix()
                     stamp = file_stamp(path)
                     ws.file_checks.pop(rel, None)
+                    if any(k[1] == rel and rows for k, rows in ws.introduced.items()):
+                        await self.pool.invalidate_files(root, {path}, timeout)
                     epoch = ws.binding_epoch
                     check = await check_in_scan(
                         self.pool, root, path, timeout, full, project_runs
@@ -528,6 +583,7 @@ class Broker:
                     if ws.binding_epoch == epoch:
                         self._remember_check(root, path, stamp, check)
                     result = check.diagnostics + incomplete(rel, check.failures)
+                    _reconcile_file_introduced(ws, rel, check)
                     added = Counter(map(fingerprint, check.diagnostics)) - Counter(
                         map(fingerprint, ws.diagnostics.get(rel, []))
                     )

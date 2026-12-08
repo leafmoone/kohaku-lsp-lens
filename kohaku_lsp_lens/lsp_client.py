@@ -544,6 +544,31 @@ class LspPool:
                         if self.clients.get(key) is client:
                             await client.refresh_open(key[1], paths)
 
+    async def invalidate_files(
+        self, root: Path, paths: set[Path], timeout: float
+    ) -> None:
+        async with asyncio.timeout(timeout):
+            for key, client in tuple(self.clients.items()):
+                if root in self.owners.get(key, ()):
+                    async with client.lock:
+                        if self.clients.get(key) is client:
+                            await client.notify(
+                                "workspace/didChangeWatchedFiles",
+                                {
+                                    "changes": [
+                                        {"uri": root.as_uri(), "type": 2},
+                                        *(
+                                            {"uri": p.as_uri(), "type": 2}
+                                            for p in paths
+                                        ),
+                                    ]
+                                },
+                            )
+                            for p in paths:
+                                uri = p.as_uri()
+                                if uri in client.documents:
+                                    await client.close_document(uri)
+
     async def stop_workspace(self, root: Path) -> int:
         return await self._stop(root)
 
