@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 from time import perf_counter
@@ -49,6 +50,25 @@ INFERRED_JS_OPTIONS = {
     "resolveJsonModule": True,
     "allowImportingTsExtensions": True,
 }
+
+
+def venv_script_dirs(root: Path, names: tuple[str, ...]) -> Iterator[Path]:
+    scripts = "Scripts" if os.name == "nt" else "bin"
+    for base in (root, root.parent):
+        if base == base.parent:
+            break
+        for name in names:
+            yield base / name / scripts
+
+
+def _discover_python_executable(root: Path) -> Path | None:
+    binaries = ("python.exe",) if os.name == "nt" else ("python", "python3")
+    for directory in venv_script_dirs(root, (".venv", "venv")):
+        for name in binaries:
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+    return None
 
 
 def npm_modules(shim: Path) -> Path:
@@ -157,6 +177,7 @@ class LspClient:
         self.root, self.binary = root, binary
         self.server = Path(binary).stem.lower()
         self.inferred_js_configured = False
+        self._configuration: dict[str, dict[str, str]] = {}
         self.process: asyncio.subprocess.Process | None = None
         self.transport: asyncio.SubprocessTransport | None = None
         self.reader: asyncio.Task | None = None
@@ -193,6 +214,10 @@ class LspClient:
                 "cargo": {"buildScripts": {"enable": False}},
                 "procMacro": {"enable": False},
             }
+        elif self.server in SERVERS["python"]:
+            python = await asyncio.to_thread(_discover_python_executable, self.root)
+            if python is not None:
+                self._configuration["python"] = {"pythonPath": str(python)}
         elif self.server == "typescript-language-server":
             sdk = await asyncio.to_thread(tsserver_path, self.binary)
             if sdk is not None:
@@ -290,7 +315,10 @@ class LspClient:
                 elif method and "id" in msg:
                     result = None
                     if method == "workspace/configuration":
-                        result = [{} for _ in msg["params"]["items"]]
+                        result = [
+                            self._configuration.get(item.get("section"), {})
+                            for item in msg["params"]["items"]
+                        ]
                     elif method == "workspace/workspaceFolders":
                         result = [{"uri": self.root.as_uri(), "name": self.root.name}]
                     await self._write({"id": msg["id"], "result": result})

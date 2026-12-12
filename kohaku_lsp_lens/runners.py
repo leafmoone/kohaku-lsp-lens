@@ -18,7 +18,15 @@ from time import monotonic, perf_counter
 
 import yaml
 
-from .lsp_client import SERVER_ARGS, SERVERS, LspError, LspPool, command, project_root
+from .lsp_client import (
+    SERVER_ARGS,
+    SERVERS,
+    LspError,
+    LspPool,
+    command,
+    project_root,
+    venv_script_dirs,
+)
 from .models import DiagnosticItem, Severity, ToolchainItem
 
 LANG = {
@@ -181,7 +189,7 @@ def files(root: Path, languages: set[str]) -> list[Path]:
 
 def binary(root: Path, name: str) -> str | None:
     dirs = [
-        root / ".venv" / ("Scripts" if os.name == "nt" else "bin"),
+        *venv_script_dirs(root, (".venv",)),
         root / "node_modules" / ".bin",
         Path(sys.executable).parent,
     ]
