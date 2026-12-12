@@ -9,7 +9,7 @@ from pathlib import Path
 from kohakuterrarium.utils.logging import get_logger
 
 from .broker import BROKER, Binding
-from .lsp_client import LspError, LspPool, project_root, uri_path
+from .lsp_client import LspError, LspPool, project_root, uri_path, utf16_column
 from .models import NavigationArgs, OutlineResponse, RenameArgs, SymbolNode
 from .runners import LANG, files, resolve_target, select_server, within
 
@@ -487,21 +487,14 @@ class RenameEdit:
 
 
 @dataclass(frozen=True, slots=True)
-class RenameFile:
+class EditedFile:
     path: Path
+    original: bytes
     content: bytes
     edits: list[RenameEdit]
 
 
-def utf16_column(line: str, units: int) -> int:
-    encoded = line.encode("utf-16-le")
-    if not 0 <= units * 2 <= len(encoded):
-        raise ValueError("UTF-16 column is outside the document")
-    return len(encoded[: units * 2].decode("utf-16-le"))
-
-
-def rename_file(path: Path, rows: list[dict]) -> RenameFile:
-    original = path.read_bytes()
+def edited_file(path: Path, original: bytes, rows: list[dict]) -> EditedFile:
     text = original.decode("utf-8-sig")
     breaks = list(re.finditer(r"\r\n|\r|\n", text))
     starts = [0, *(m.end() for m in breaks)]
@@ -528,13 +521,13 @@ def rename_file(path: Path, rows: list[dict]) -> RenameFile:
     limit = len(text)
     for edit in reversed(edits):
         if not edit.start <= edit.end <= limit:
-            raise ValueError(f"Invalid or overlapping rename edits for {path}")
+            raise ValueError(f"Invalid or overlapping edits for {path}")
         text = text[: edit.start] + edit.new + text[edit.end :]
         limit = edit.start
     content = (BOM_UTF8 if original.startswith(BOM_UTF8) else b"") + text.encode(
         "utf-8"
     )
-    return RenameFile(path, content, edits)
+    return EditedFile(path, original, content, edits)
 
 
 def workspace_edits(root: Path, edit: dict) -> dict[Path, list[dict]]:
@@ -561,9 +554,34 @@ def workspace_edits(root: Path, edit: dict) -> dict[Path, list[dict]]:
     return files
 
 
+async def format_document(
+    pool: LspPool, binding: Binding, path: Path, timeout: float
+) -> list[EditedFile]:
+    language = LANG.get(path.suffix.lower(), "text")
+    server, exe = symbol_server(binding.root, path, language)
+    if not exe or not server:
+        raise LspError(f"No language server installed for {language} formatting")
+    original = path.read_bytes()
+    text = original.decode("utf-8-sig")
+    with BROKER.observe(binding, "lsp_format", path) as engines:
+        engines.add(server)
+        rows = await pool.call(
+            binding.root, language, exe, timeout, "textDocument/formatting", path, text,
+            {"textDocument": {"uri": path.as_uri()},
+             "options": {"tabSize": 4, "insertSpaces": True}},
+        )
+        binding.check_active()
+        if not rows:
+            return []
+        if path.read_bytes() != original:
+            raise LspError(f"{path} changed during formatting; read it and retry")
+        file = edited_file(path, original, rows)
+        return [file] if file.content != original else []
+
+
 async def rename(
     pool: LspPool, binding: Binding, path: Path, args: RenameArgs, timeout: float
-) -> list[RenameFile]:
+) -> list[EditedFile]:
     root = binding.root
     language = LANG.get(path.suffix.lower(), "text")
     server, exe = symbol_server(root, path, language)
@@ -589,6 +607,6 @@ async def rename(
         )
         binding.check_active()
         return [
-            rename_file(file, rows)
+            edited_file(file, file.read_bytes(), rows)
             for file, rows in workspace_edits(root, edit or {}).items()
         ]

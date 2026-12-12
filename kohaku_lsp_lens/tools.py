@@ -1,6 +1,7 @@
 import json
 import re
 from collections.abc import Callable
+from difflib import unified_diff
 from pathlib import Path
 from typing import ClassVar
 
@@ -18,9 +19,10 @@ from kohakuterrarium.modules.tool.base import (
 
 from .access import agent_target
 from .broker import BROKER, Binding
-from .lsp_client import LspError, uri_path
+from .lsp_client import LspError, uri_path, utf16_column
 from .models import (
     DiagnosticsArgs,
+    FormatArgs,
     NavigationArgs,
     OutlineArgs,
     OutlineResponse,
@@ -28,19 +30,28 @@ from .models import (
     RenameArgs,
     ScanResponse,
 )
-from .symbols import flatten, navigation, outline, read_symbol, rename, utf16_column
+from .symbols import (
+    EditedFile,
+    flatten,
+    format_document,
+    navigation,
+    outline,
+    read_symbol,
+    rename,
+)
 
 DOCS = {
     "lsp_diagnostics": "Scan files or directories across local projects (absolute or relative to working_dir; omit for working_dir); severity: all, error, warning. Incomplete checks are flagged separately.",
     "lsp_outline": "Pass path to list qualified symbols, signatures and line ranges without reading the whole file.",
     "lsp_read_symbol": "Pass path and either symbol or an ordered list of symbols, such as Class.method. Returns only their source with line numbers.",
     "lsp_navigation": "Use action definition, references, hover or workspace_symbol. Position actions require path, line and column (1-based); workspace_symbol uses query and optional path to select language.",
+    "lsp_format": "Format one file using its language server. Pass path and apply=false for a unified diff, or apply=true to write and re-check. Read the file before applying.",
     "lsp_rename": "Rename a symbol across its workspace. Pass path, 1-based line and column, new_name, and apply=false to preview or apply=true to write and re-check. Read affected files before applying.",
 }
 ARGS = dict(
     zip(
         DOCS,
-        (DiagnosticsArgs, OutlineArgs, ReadArgs, NavigationArgs, RenameArgs),
+        (DiagnosticsArgs, OutlineArgs, ReadArgs, NavigationArgs, FormatArgs, RenameArgs),
         strict=True,
     )
 )
@@ -233,6 +244,20 @@ def navigation_text(
     return output
 
 
+def format_preview(root: Path, file: EditedFile) -> str:
+    rel = file.path.relative_to(root).as_posix()
+    lines = unified_diff(
+        file.original.decode("utf-8-sig").splitlines(keepends=True),
+        file.content.decode("utf-8-sig").splitlines(keepends=True),
+        fromfile=f"a/{rel}",
+        tofile=f"b/{rel}",
+    )
+    return "".join(
+        line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+        for line in lines
+    )
+
+
 class LensTool(BaseTool):
     needs_context = True
     path_arguments: ClassVar[dict[str, str]] = {"path": "read", "paths": "read"}
@@ -314,11 +339,20 @@ class LensTool(BaseTool):
                 output = await read_symbol(
                     BROKER.pool, binding, str(path), names, timeout
                 )
-            elif isinstance(data, RenameArgs):
-                edits = await rename(BROKER.pool, binding, path, data, timeout)
+            elif isinstance(data, (RenameArgs, FormatArgs)):
+                if isinstance(data, FormatArgs):
+                    edits = await format_document(BROKER.pool, binding, path, timeout)
+                else:
+                    edits = await rename(BROKER.pool, binding, path, data, timeout)
                 total = sum(len(file.edits) for file in edits)
                 if not total:
-                    output = "No rename edits returned."
+                    output = (
+                        "No formatting changes needed."
+                        if isinstance(data, FormatArgs)
+                        else "No rename edits returned."
+                    )
+                elif isinstance(data, FormatArgs) and not data.apply:
+                    output = format_preview(project, edits[0])
                 elif not data.apply:
                     lines = [f"Rename preview: {total} edits in {len(edits)} files"]
                     for file in edits:

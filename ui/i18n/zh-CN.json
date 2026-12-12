@@ -99,14 +99,14 @@
   "settings.group.limits": "执行与回注限额",
   "settings.group.limitsDesc": "限制单次增量检查超时与注入给 Agent 的阻断诊断条数。",
   "settings.timeout.title": "检查超时（ms）",
-  "settings.timeout.hint": "单次增量诊断最大等待毫秒数（500 至 60000 ms）。",
+  "settings.timeout.hint": "单次增量诊断最大等待毫秒数（500 至 30000 ms）。",
   "settings.maxBlockers.title": "最大阻断条数",
-  "settings.maxBlockers.hint": "单次检查最多回注的阻断性错误条数（1 至 50）。",
+  "settings.maxBlockers.hint": "单次检查最多回注的阻断性错误条数（1 至 30）。",
   "settings.toggleOn": "已开启",
   "settings.toggleOff": "已关闭",
   "settings.save": "保存",
   "settings.reset": "恢复默认",
   "settings.saved": "已保存 LSP 透视镜设置。",
   "settings.resetDone": "已恢复 LSP 透视镜默认设置。",
-  "settings.invalidRange": "超时时间需在 500 到 60000 ms 之间，最大阻断条数需在 1 到 50 之间。"
+  "settings.invalidRange": "超时时间需在 500 到 30000 ms 之间，最大阻断条数需在 1 到 30 之间。"
 }

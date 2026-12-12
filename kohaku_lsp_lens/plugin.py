@@ -143,7 +143,8 @@ class LspLensPlugin(BasePlugin):
             "Before reading large code files (>150 lines), call lsp_outline(path) and lsp_read_symbol(path, symbol) "
             "to inspect exact symbols with minimal tokens. After editing or before finishing a task, call "
             "lsp_diagnostics(paths=[...]) on the target file or repository root. Use lsp_navigation to find "
-            "definitions or references, and lsp_rename to preview or apply a workspace rename. "
+            "definitions or references, lsp_rename for a workspace rename, and lsp_format for a single file. "
+            "Preview edits with apply=false and read affected files before apply=true. "
             "Fix STOP errors before committing."
         )
 

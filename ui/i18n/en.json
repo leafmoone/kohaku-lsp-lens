@@ -99,14 +99,14 @@
   "settings.group.limits": "Execution Limits",
   "settings.group.limitsDesc": "Bound check latency and diagnostic payload size injected back into agents.",
   "settings.timeout.title": "Check timeout (ms)",
-  "settings.timeout.hint": "Maximum wait time per incremental diagnostic pass (500 to 60000 ms).",
+  "settings.timeout.hint": "Maximum wait time per incremental diagnostic pass (500 to 30000 ms).",
   "settings.maxBlockers.title": "Max blocker items",
-  "settings.maxBlockers.hint": "Maximum number of blocking errors injected per check (1 to 50).",
+  "settings.maxBlockers.hint": "Maximum number of blocking errors injected per check (1 to 30).",
   "settings.toggleOn": "On",
   "settings.toggleOff": "Off",
   "settings.save": "Save",
   "settings.reset": "Reset Defaults",
   "settings.saved": "LSP Lens settings saved.",
   "settings.resetDone": "LSP Lens settings restored to defaults.",
-  "settings.invalidRange": "Timeout must be between 500 and 60000 ms, and max blockers between 1 and 50."
+  "settings.invalidRange": "Timeout must be between 500 and 30000 ms, and max blockers between 1 and 30."
 }

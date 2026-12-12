@@ -198,7 +198,7 @@ export function createLspLensStore(kt) {
     }
   }
 
-  async function runScan(workspace, targetPath, severity) {
+  async function runScan(workspace, targetPath) {
     if (disposed || !kt || !kt.api) return null
     state.scanLoading = true
     state.scanError = ""
@@ -208,7 +208,7 @@ export function createLspLensStore(kt) {
     const payload = {
       workspace: scanWs || null,
       path: cleanPath || null,
-      severity: severity === "error" || severity === "warning" ? severity : "all",
+      severity: "all",
     }
     try {
       const resp = await kt.api.post("/scan", payload)

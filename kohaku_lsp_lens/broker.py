@@ -1,5 +1,5 @@
 import asyncio
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -135,23 +135,40 @@ class Workspace:
         return [*self.members.values(), *self.observers.values()]
 
 
+def _error_groups(rows: list[DiagnosticItem]) -> dict[Fingerprint, list[DiagnosticItem]]:
+    groups: dict[Fingerprint, list[DiagnosticItem]] = defaultdict(list)
+    for row in rows:
+        if row.severity == "error":
+            groups[fingerprint(row)].append(row)
+    return groups
+
+
+def _match_errors(
+    previous: list[DiagnosticItem],
+    groups: dict[Fingerprint, list[DiagnosticItem]],
+    check: Check,
+) -> list[DiagnosticItem]:
+    # Each session consumes occurrences independently, in diagnostic order.
+    used: Counter[Fingerprint] = Counter()
+    kept = []
+    for row in previous:
+        key = fingerprint(row)
+        matches = groups.get(key)
+        if matches and used[key] < len(matches):
+            kept.append(matches[used[key]])
+            used[key] += 1
+        elif row.source in check.failures or row.source not in check.runners:
+            kept.append(row)
+    return kept
+
+
 def _reconcile_file_introduced(ws: Workspace, rel: str, check: Check) -> int:
-    available = Counter(
-        fingerprint(d) for d in check.diagnostics if d.severity == "error"
-    )
+    groups = _error_groups(check.diagnostics)
     resolved = 0
     for key in [k for k in ws.introduced if k[1] == rel]:
-        remaining = Counter(available)
-        kept = []
-        for d in ws.introduced.get(key, []):
-            f = fingerprint(d)
-            if remaining[f]:
-                remaining[f] -= 1
-                kept.append(next(x for x in check.diagnostics if fingerprint(x) == f))
-            elif d.source in check.failures or d.source not in check.runners:
-                kept.append(d)
-            else:
-                resolved += 1
+        previous = ws.introduced[key]
+        kept = _match_errors(previous, groups, check)
+        resolved += len(previous) - len(kept)
         ws.introduced[key] = kept
     if resolved:
         ws.fixed += resolved
@@ -454,25 +471,14 @@ class Broker:
             marked.append(row)
             if fresh:
                 new.append(row)
-        available = Counter(fingerprint(d) for d in marked if d.severity == "error")
-        existing = []
-        resolved = 0
-        for d in ws.introduced.get(key, []):
-            f = fingerprint(d)
-            if available[f]:
-                available[f] -= 1
-                existing.append(next(x for x in marked if fingerprint(x) == f))
-            elif d.source in after.failures or d.source not in after.runners:
-                existing.append(d)
-            else:
-                resolved += 1
+        previous = ws.introduced.get(key, [])
+        existing = _match_errors(previous, _error_groups(marked), after)
+        resolved = len(previous) - len(existing)
         errors = [d for d in new if d.severity == "error"]
         warnings = [d for d in new if d.severity == "warning"]
-        for d in errors:
-            f = fingerprint(d)
-            if available[f]:
-                available[f] -= 1
-                existing.append(d)
+        # A refreshed baseline can mark a previously introduced occurrence as fresh again.
+        matched = {id(row) for row in existing}
+        existing.extend(row for row in errors if id(row) not in matched)
         ws.introduced[key] = existing
         failures = {**before.failures, **after.failures}
         ws.diagnostics[rel] = marked + incomplete(rel, failures)

@@ -154,7 +154,7 @@ def test_cross_repository_session(tmp_path, monkeypatch):
             assert {e.tool_name for e in ws.events} == {
                 "write",
                 "multi_edit",
-                *(name for name in tools if name != "lsp_rename"),
+                *(name for name in tools if name not in {"lsp_rename", "lsp_format"}),
             }
             assert all(
                 e.session_id == "global-test"

@@ -25,6 +25,7 @@ from .lsp_client import (
     LspPool,
     command,
     project_root,
+    utf16_column,
     venv_script_dirs,
 )
 from .models import DiagnosticItem, Severity, ToolchainItem
@@ -210,7 +211,7 @@ def select_server(
 def item(
     root: Path,
     path: Path,
-    text: str,
+    lines: list[str],
     line: int,
     column: int,
     end_line: int,
@@ -220,7 +221,6 @@ def item(
     code: str,
     message: str,
 ) -> DiagnosticItem:
-    lines = text.splitlines()
     return DiagnosticItem(
         path=path.relative_to(root).as_posix(),
         line=max(1, line),
@@ -251,7 +251,7 @@ def syntax(root: Path, path: Path, language: str, text: str) -> list[DiagnosticI
             item(
                 root,
                 path,
-                text,
+                text.splitlines(),
                 line,
                 col,
                 exc.end_lineno or line,
@@ -279,7 +279,7 @@ def syntax(root: Path, path: Path, language: str, text: str) -> list[DiagnosticI
             item(
                 root,
                 path,
-                text,
+                text.splitlines(),
                 line,
                 col,
                 line,
@@ -294,8 +294,17 @@ def syntax(root: Path, path: Path, language: str, text: str) -> list[DiagnosticI
 
 
 def lsp_items(
-    root: Path, path: Path, text: str, source: str, rows: list[dict]
+    root: Path, path: Path, text: str | list[str], source: str, rows: list[dict]
 ) -> list[DiagnosticItem]:
+    lines = text.splitlines() if isinstance(text, str) else text
+
+    def column(pos: dict[str, int]) -> int:
+        index, units = pos["line"], pos["character"]
+        if source == "pyright" or not 0 <= index < len(lines):
+            # The standalone CLI already supplies its own column convention.
+            return units + 1
+        return utf16_column(lines[index], units) + 1
+
     severities: dict[int, Severity] = {1: "error", 2: "warning", 3: "info", 4: "hint"}
     result = []
     for row in rows:
@@ -304,11 +313,11 @@ def lsp_items(
             item(
                 root,
                 path,
-                text,
+                lines,
                 a["line"] + 1,
-                a["character"] + 1,
+                column(a),
                 b["line"] + 1,
-                b["character"] + 1,
+                column(b),
                 severities.get(row.get("severity", 2), "warning"),
                 source,
                 str(row.get("code", "")),
@@ -374,12 +383,12 @@ def eslint_config(root: Path) -> bool:
 
 
 def parse_cli(
-    root: Path, path: Path, text: str, name: str, output: str, cwd: Path
+    root: Path, path: Path, text: str, name: str, output: str, cwd: Path, source_lines: list[str]
 ) -> list[DiagnosticItem]:
     def make(
         line: int, col: int, end: int, ec: int, level: Severity, code: str, msg: str
     ) -> DiagnosticItem:
-        return item(root, path, text, line, col, end, ec, level, name, code, msg)
+        return item(root, path, source_lines, line, col, end, ec, level, name, code, msg)
 
     if name == "ruff":
         return [
@@ -400,7 +409,7 @@ def parse_cli(
         return lsp_items(
             root,
             path,
-            text,
+            source_lines,
             name,
             [
                 {
@@ -584,6 +593,7 @@ async def cli(
     root: Path,
     path: Path,
     text: str,
+    source_lines: list[str],
     name: str,
     exe: str,
     timeout: float,
@@ -616,7 +626,7 @@ async def cli(
             )
     if code == 0 and (name == "node" or not out.strip()):
         return []
-    result = parse_cli(root, path, text, name, out, cwd)
+    result = parse_cli(root, path, text, name, out, cwd, source_lines)
     elsewhere = name in {"tsc", "vue-tsc", "go", "cargo"} and bool(
         re.search(r'\(\d+,\d+\):|:\d+:\d+:|"reason":"compiler-message"', out)
     )
@@ -659,6 +669,7 @@ async def check_in_scan(
         runners.append(BUILTINS[language])
         diagnostics = syntax(root, path, language, text)
     if not diagnostics:
+        source_lines = text.splitlines()
         cwd = project_root(root, path, language)
         has_manifest = language != "rust" or (cwd / "Cargo.toml").is_file()
         server, lsp = (
@@ -683,10 +694,10 @@ async def check_in_scan(
                     rows = await pool.call(
                         root, language, exe, timeout, "diagnostics", path, text, {}
                     )
-                    return name, lsp_items(root, path, text, name, rows), ""
+                    return name, lsp_items(root, path, source_lines, name, rows), ""
                 return (
                     name,
-                    await cli(root, path, text, name, exe, timeout, project_runs),
+                    await cli(root, path, text, source_lines, name, exe, timeout, project_runs),
                     "",
                 )
             except TimeoutError:

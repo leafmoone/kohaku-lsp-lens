@@ -9,12 +9,13 @@
 import { computed, defineComponent, h, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { notify, useLocale, useWorkContext } from "@kohakuterrarium/ui-sdk"
 
+import { renderDiagnosticsPane } from "./DiagnosticsPane.js"
+import { renderOutlinePane } from "./OutlinePane.js"
 import { getLspLensStore } from "./api.js"
 import { translateLensText } from "./i18n.js"
 import {
   ALL_WORKSPACES_VALUE,
   classifyEventTool,
-  countOutlineSymbols,
   formatEventTime,
   formatLatencyMs,
   groupDiagnosticsByFile,
@@ -22,92 +23,6 @@ import {
   summarizeToolchain,
   summarizeWorkspaceMetrics,
 } from "./utils.js"
-
-async function copyTextToClipboard(text) {
-  if (
-    typeof navigator !== "undefined" &&
-    navigator.clipboard &&
-    typeof navigator.clipboard.writeText === "function"
-  ) {
-    try {
-      await navigator.clipboard.writeText(text)
-      return true
-    } catch (_err) {
-      // Fall through to legacy textarea selection copy in desktop WebViews.
-    }
-  }
-  if (typeof document === "undefined" || !document.body) return false
-  const area = document.createElement("textarea")
-  area.value = text
-  area.setAttribute("readonly", "readonly")
-  area.style.position = "fixed"
-  area.style.left = "-9999px"
-  area.style.top = "-9999px"
-  document.body.appendChild(area)
-  area.select()
-  let copied = false
-  try {
-    copied = Boolean(document.execCommand && document.execCommand("copy"))
-  } catch (_err) {
-    copied = false
-  } finally {
-    document.body.removeChild(area)
-  }
-  return copied
-}
-
-function buildSvg(paths, size) {
-  return h(
-    "svg",
-    {
-      class: "kll-icon",
-      viewBox: "0 0 24 24",
-      width: String(size),
-      height: String(size),
-      fill: "none",
-      stroke: "currentColor",
-      "stroke-width": "2",
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round",
-      "aria-hidden": "true",
-    },
-    paths.map((spec) => h(spec.tag, spec.attrs)),
-  )
-}
-
-function iconChevron(expanded) {
-  return buildSvg(
-    [
-      {
-        tag: "polyline",
-        attrs: { points: expanded ? "6 9 12 15 18 9" : "9 18 15 12 9 6" },
-      },
-    ],
-    13,
-  )
-}
-
-function iconCopy() {
-  return buildSvg(
-    [
-      { tag: "rect", attrs: { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" } },
-      { tag: "path", attrs: { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" } },
-    ],
-    12,
-  )
-}
-
-function iconFileCode() {
-  return buildSvg(
-    [
-      { tag: "path", attrs: { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" } },
-      { tag: "polyline", attrs: { points: "14 2 14 8 20 8" } },
-      { tag: "polyline", attrs: { points: "10 13 8 15 10 17" } },
-      { tag: "polyline", attrs: { points: "14 13 16 15 14 17" } },
-    ],
-    13,
-  )
-}
 
 export const InspectorTab = defineComponent({
   name: "KllInspectorTab",
@@ -209,11 +124,7 @@ export const InspectorTab = defineComponent({
     async function handleScan() {
       if (!store) return
       try {
-        const res = await store.runScan(
-          effectiveWorkspace.value || null,
-          scanPathInput.value || null,
-          severityFilter.value,
-        )
+        const res = await store.runScan(effectiveWorkspace.value || null, scanPathInput.value || null)
         if (res) {
           notify(
             tr("inspector.toastScanned", {
@@ -240,15 +151,6 @@ export const InspectorTab = defineComponent({
       } catch (err) {
         notify(String(err), "error")
       }
-    }
-
-    async function handleCopyLoc(pathStr, line) {
-      const loc = `${pathStr}:${line}`
-      const ok = await copyTextToClipboard(loc)
-      notify(
-        tr(ok ? "inspector.toastCopied" : "inspector.toastCopyFailed", { loc }),
-        ok ? "success" : "error",
-      )
     }
 
     function openOutlineForFile(filePath) {
@@ -412,321 +314,6 @@ export const InspectorTab = defineComponent({
                 )
               }),
             ),
-      ])
-    }
-
-    function renderDiagnosticsSubView() {
-      const groups = groupedDiagnostics.value
-      return h("div", { class: "kll-subview", "data-testid": "kll-view-diagnostics" }, [
-        h("div", { class: "kll-diag-bar" }, [
-          h("div", { class: "kll-segmented", role: "group" }, [
-            h(
-              "button",
-              {
-                type: "button",
-                class: ["kll-segmented__btn", severityFilter.value === "all" ? "is-active" : ""],
-                "data-testid": "kll-filter-all",
-                onClick: () => {
-                  severityFilter.value = "all"
-                },
-              },
-              tr("inspector.diag.filterAll", null),
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                class: ["kll-segmented__btn", severityFilter.value === "error" ? "is-active" : ""],
-                "data-testid": "kll-filter-error",
-                onClick: () => {
-                  severityFilter.value = "error"
-                },
-              },
-              tr("inspector.diag.filterError", null),
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                class: [
-                  "kll-segmented__btn",
-                  severityFilter.value === "warning" ? "is-active" : "",
-                ],
-                "data-testid": "kll-filter-warning",
-                onClick: () => {
-                  severityFilter.value = "warning"
-                },
-              },
-              tr("inspector.diag.filterWarning", null),
-            ),
-          ]),
-          h("input", {
-            type: "search",
-            class: "kll-input kll-diag-search",
-            value: searchQuery.value,
-            placeholder: tr("inspector.diag.searchPlaceholder", null),
-            "aria-label": tr("inspector.diag.searchPlaceholder", null),
-            "data-testid": "kll-diag-search",
-            onInput: (event) => {
-              searchQuery.value = event.target.value
-            },
-          }),
-        ]),
-
-        groups.length === 0
-          ? h("div", { class: "kll-empty", "data-testid": "kll-diag-empty" }, tr("inspector.diag.empty", null))
-          : h(
-              "div",
-              { class: "kll-diag-groups" },
-              groups.map((group) =>
-                h(
-                  "div",
-                  {
-                    key: group.path,
-                    class: "kll-diag-group",
-                    "data-testid": "kll-diag-file-group",
-                  },
-                  [
-                    h("div", { class: "kll-diag-group__head" }, [
-                      h("div", { class: "kll-diag-group__path kll-mono", title: group.path }, [
-                        iconFileCode(),
-                        h("span", null, group.path),
-                      ]),
-                      h("div", { class: "kll-diag-group__counts" }, [
-                        group.errorCount > 0
-                          ? h(
-                              "span",
-                              { class: "kll-pill is-sev-error kll-mono" },
-                              `${group.errorCount} ${tr("inspector.diag.severity.error", null)}`,
-                            )
-                          : null,
-                        group.warningCount > 0
-                          ? h(
-                              "span",
-                              { class: "kll-pill is-sev-warning kll-mono" },
-                              `${group.warningCount} ${tr("inspector.diag.severity.warning", null)}`,
-                            )
-                          : null,
-                        h(
-                          "button",
-                          {
-                            type: "button",
-                            class: "kll-btn kll-btn--ghost kll-btn--xs",
-                            "data-testid": "kll-diag-open-outline",
-                            onClick: () => openOutlineForFile(group.path),
-                          },
-                          tr("inspector.diag.viewOutline", null),
-                        ),
-                      ]),
-                    ]),
-                    h(
-                      "div",
-                      { class: "kll-diag-list" },
-                      group.items.map((item, idx) => {
-                        const sev = item.severity || "info"
-                        const locLabel = `L${item.line}:${item.column}`
-                        return h(
-                          "div",
-                          {
-                            key: `${group.path}-${item.line}-${item.column}-${item.code}-${idx}`,
-                            class: ["kll-diag-item", `is-sev-${sev}`],
-                            "data-testid": "kll-diag-item",
-                          },
-                          [
-                            h("div", { class: "kll-diag-item__top" }, [
-                              h("span", { class: "kll-diag-loc kll-mono" }, locLabel),
-                              h(
-                                "span",
-                                { class: ["kll-pill", `is-sev-${sev}`] },
-                                tr(`inspector.diag.severity.${sev}`, null),
-                              ),
-                              item.is_new
-                                ? h(
-                                    "span",
-                                    { class: "kll-pill kll-pill--new", "data-testid": "kll-diag-new" },
-                                    tr("inspector.diag.newBadge", null),
-                                  )
-                                : null,
-                              h(
-                                "span",
-                                { class: "kll-diag-source kll-mono" },
-                                item.code ? `${item.source} [${item.code}]` : item.source || "--",
-                              ),
-                              h(
-                                "button",
-                                {
-                                  type: "button",
-                                  class: "kll-btn kll-btn--ghost kll-btn--xs kll-diag-copy",
-                                  title: `${group.path}:${item.line}`,
-                                  "data-testid": "kll-copy-loc",
-                                  onClick: () => void handleCopyLoc(group.path, item.line),
-                                },
-                                [iconCopy(), h("span", null, tr("inspector.diag.copyLoc", null))],
-                              ),
-                            ]),
-                            h("div", { class: "kll-diag-msg" }, item.message || ""),
-                            item.line_text
-                              ? h(
-                                  "pre",
-                                  { class: "kll-diag-code kll-mono" },
-                                  item.line_text,
-                                )
-                              : null,
-                          ],
-                        )
-                      }),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-      ])
-    }
-
-    function renderSymbolNode(node, depth, parentKey) {
-      const key = `${parentKey}/${node.qualname || node.name}@${node.start_line}`
-      const children = Array.isArray(node.children) ? node.children : []
-      const hasChildren = children.length > 0
-      const expanded = !collapsedNodes.value[key]
-      const decorators = Array.isArray(node.decorators) ? node.decorators : []
-      const kind = typeof node.kind === "string" && node.kind ? node.kind : "symbol"
-
-      return h(
-        "div",
-        {
-          key,
-          class: "kll-outline-node",
-          style: { "--kll-depth": String(depth) },
-          "data-testid": "kll-outline-node",
-        },
-        [
-          h("div", { class: "kll-outline-row" }, [
-            hasChildren
-              ? h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "kll-outline-toggle",
-                    "aria-expanded": String(expanded),
-                    "data-testid": "kll-outline-toggle",
-                    onClick: () => toggleOutlineNode(key),
-                  },
-                  [iconChevron(expanded)],
-                )
-              : h("span", { class: "kll-outline-spacer" }),
-            h("span", { class: ["kll-kind-pill", `is-kind-${kind.toLowerCase()}`] }, kind),
-            h("span", { class: "kll-outline-name kll-mono" }, node.name),
-            h(
-              "span",
-              { class: "kll-outline-span kll-mono" },
-              `L${node.start_line}-L${node.end_line}`,
-            ),
-            ...decorators.map((dec) =>
-              h("span", { key: dec, class: "kll-decorator-chip kll-mono" }, dec.startsWith("@") ? dec : `@${dec}`),
-            ),
-          ]),
-          node.signature
-            ? h("div", { class: "kll-outline-sig kll-mono" }, node.signature)
-            : null,
-          node.doc ? h("div", { class: "kll-outline-doc" }, node.doc) : null,
-          hasChildren && expanded
-            ? h(
-                "div",
-                { class: "kll-outline-children" },
-                children.map((child) => renderSymbolNode(child, depth + 1, key)),
-              )
-            : null,
-        ],
-      )
-    }
-
-    function renderOutlineSubView() {
-      const outline = store ? store.state.outlineData : null
-      const loading = Boolean(store && store.state.outlineLoading)
-      const errText = store ? store.state.outlineError : ""
-      const symbols = outline && Array.isArray(outline.symbols) ? outline.symbols : []
-      const symbolCount = countOutlineSymbols(symbols)
-
-      return h("div", { class: "kll-subview", "data-testid": "kll-view-outline" }, [
-        h("div", { class: "kll-outline-controls" }, [
-          h("input", {
-            type: "text",
-            class: "kll-input kll-mono kll-outline-input",
-            value: outlinePathInput.value,
-            placeholder: tr("inspector.outline.pathPlaceholder", null),
-            "aria-label": tr("inspector.outline.pathLabel", null),
-            "data-testid": "kll-outline-path-input",
-            onInput: (event) => {
-              outlinePathInput.value = event.target.value
-            },
-            onKeyup: (event) => {
-              if (event.key === "Enter") handleLoadOutline()
-            },
-          }),
-          h(
-            "button",
-            {
-              type: "button",
-              class: "kll-btn kll-btn--primary",
-              disabled: loading || !outlineWorkspace.value || !outlinePathInput.value.trim(),
-              "data-testid": "kll-outline-load-btn",
-              onClick: handleLoadOutline,
-            },
-            tr(loading ? "inspector.outline.loading" : "inspector.outline.loadBtn", null),
-          ),
-        ]),
-
-        quickOutlineFiles.value.length > 0
-          ? h("div", { class: "kll-quick-files" }, [
-              h("span", { class: "kll-quick-files__label" }, tr("inspector.outline.quickFiles", null)),
-              ...quickOutlineFiles.value.map((file) =>
-                h(
-                  "button",
-                  {
-                    key: file,
-                    type: "button",
-                    class: [
-                      "kll-quick-chip",
-                      "kll-mono",
-                      outlinePathInput.value === file ? "is-active" : "",
-                    ],
-                    "data-testid": "kll-outline-quick-chip",
-                    onClick: () => openOutlineForFile(file),
-                  },
-                  file,
-                ),
-              ),
-            ])
-          : null,
-
-        errText ? h("div", { class: "kll-error-box", role: "alert" }, errText) : null,
-
-        loading
-          ? h("div", { class: "kll-empty" }, tr("inspector.outline.loading", null))
-          : !outline
-            ? h("div", { class: "kll-empty" }, tr("inspector.outline.empty", null))
-            : h("div", { class: "kll-outline-panel" }, [
-                h("div", { class: "kll-outline-meta kll-mono", "data-testid": "kll-outline-meta" }, [
-                  h("span", null, outline.path),
-                  h(
-                    "span",
-                    { class: "kll-outline-meta__right" },
-                    tr("inspector.outline.meta", {
-                      language: outline.language || "unknown",
-                      lines: outline.line_count || 0,
-                      symbols: symbolCount,
-                      engine: outline.source_engine || "builtin",
-                    }),
-                  ),
-                ]),
-                symbols.length === 0
-                  ? h("div", { class: "kll-empty" }, tr("inspector.outline.noSymbols", null))
-                  : h(
-                      "div",
-                      { class: "kll-outline-tree", "data-testid": "kll-outline-tree" },
-                      symbols.map((sym) => renderSymbolNode(sym, 0, "root")),
-                    ),
-              ]),
       ])
     }
 
@@ -1003,9 +590,14 @@ export const InspectorTab = defineComponent({
             ]),
 
             activeSubtab.value === "diagnostics"
-              ? renderDiagnosticsSubView()
+              ? renderDiagnosticsPane({
+                  groups: groupedDiagnostics.value, severityFilter, searchQuery, openOutlineForFile, tr,
+                })
               : activeSubtab.value === "outline"
-                ? renderOutlineSubView()
+                ? renderOutlinePane({
+                    store, tr, outlinePathInput, outlineWorkspace, quickOutlineFiles,
+                    collapsedNodes, toggleOutlineNode, openOutlineForFile, handleLoadOutline,
+                  })
                 : renderEventsSubView(),
           ]),
         ]),

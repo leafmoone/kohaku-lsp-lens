@@ -19,7 +19,7 @@ from kohakuterrarium.packages.manifest import _validate_package
 from kohakuterrarium.packages.slots.ui import parse_ui_slot
 from kohakuterrarium.utils.file.guard import FileReadState, PathBoundaryGuard
 
-from kohaku_lsp_lens.broker import BROKER
+from kohaku_lsp_lens.broker import BROKER, Binding, Broker, _reconcile_file_introduced
 from kohaku_lsp_lens.lsp_client import LspPool, uri_path
 from kohaku_lsp_lens.models import (
     LensStatusResponse,
@@ -29,9 +29,69 @@ from kohaku_lsp_lens.models import (
 )
 from kohaku_lsp_lens.plugin import LspLensPlugin
 from kohaku_lsp_lens.routes import router
-from kohaku_lsp_lens.runners import binary, check_file
+from kohaku_lsp_lens.runners import Check, binary, check_file, lsp_items
 from kohaku_lsp_lens.symbols import local_navigation
-from kohaku_lsp_lens.tools import LensTool
+from kohaku_lsp_lens.tools import LensTool, navigation_text
+
+
+def test_utf16_and_repeated_errors(tmp_path):
+    path = tmp_path / "emoji.py"
+    text = "a😀b"
+    path.write_text(text, encoding="utf-8")
+    span = {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 4}}
+    rows = [{"range": span, "severity": 1, "message": "same"}]
+    diagnostic = lsp_items(tmp_path, path, text, "pyright-langserver", rows)[0]
+    assert (diagnostic.column, diagnostic.end_column, diagnostic.line_text) == (3, 4, text)
+    result = {"source_engine": diagnostic.source, "results": [{"uri": path.as_uri(), "range": span}]}
+    nav = navigation_text(tmp_path, path, NavigationArgs(action="definition"), result)
+    assert nav[1].startswith("emoji.py:1:3 ")
+
+    broker = Broker()
+    binding = Binding(tmp_path, "session", "agent")
+    empty = Check([], [diagnostic.source], {}, 0)
+    first = Check([diagnostic] * 3, empty.runners, {}, 0)
+    shifted = Check([diagnostic.model_copy(update={"column": i}) for i in (1, 2, 3)], empty.runners, {}, 0)
+    broker.record(binding, "write", path, empty, first)
+    delta = broker.record(binding, "multi_edit", path, first, shifted)
+    assert [d.column for d in delta.blockers] == [1, 2, 3]
+    ws = broker.workspace(tmp_path)
+    assert _reconcile_file_introduced(ws, path.name, shifted) == 0
+    assert [d.column for d in ws.introduced[binding.session, path.name]] == [1, 2, 3]
+    single = Check(shifted.diagnostics[:1], empty.runners, {}, 0)
+    assert _reconcile_file_introduced(ws, path.name, single) == 2
+    refreshed = broker.record(binding, "multi_edit", path, empty, shifted)
+    assert [d.column for d in refreshed.blockers] == [1, 2, 3]
+
+
+def test_format_real(tmp_path, monkeypatch):
+    monkeypatch.setenv("KT_CONFIG_DIR", str(tmp_path / "config"))
+    path = tmp_path / "format.js"
+    original = "const value={a:1,b:2};\r\n".encode("utf-8-sig")
+    path.write_bytes(original)
+
+    async def run():
+        ctx = ToolContext(agent_name="coder", session=None, working_dir=tmp_path,
+                          file_read_state=FileReadState())
+        tool = LensTool("lsp_format")
+        assert set(tool.get_parameters_schema()["required"]) == {"path", "apply"}
+        try:
+            preview = await tool.execute({"path": path.name, "apply": False}, ctx)
+            assert preview.success and "--- a/format.js" in preview.output
+            assert "+const value = " in preview.output and path.read_bytes() == original
+            args = {"path": path.name, "apply": True}
+            denied = await tool.execute(args, ctx)
+            assert not denied.success and path.read_bytes() == original
+            assert (await ReadTool().execute({"path": path.name}, ctx)).success
+            applied = await tool.execute(args, ctx)
+            assert applied.success and "0 errors, 0 warnings" in applied.output
+            assert path.read_bytes() == "const value = { a: 1, b: 2 };\r\n".encode("utf-8-sig")
+            (tmp_path / "plain.py").write_text("x=1\n", encoding="utf-8")
+            result = await tool.execute({"path": "plain.py", "apply": False}, ctx)
+            assert not result.success and "does not support document formatting" in str(result.error)
+        finally:
+            await BROKER.pool.stop_all()
+
+    asyncio.run(run())
 
 
 def test_pyright_real(tmp_path):
@@ -148,6 +208,7 @@ def test_kt_hooks_real(tmp_path, monkeypatch):
                 "lsp_read_symbol",
                 "lsp_navigation",
                 "lsp_rename",
+                "lsp_format",
             }
             status = await call(
                 WriteTool(), {"path": "main.py", "content": 'answer: int = "wrong"\n'}

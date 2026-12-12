@@ -145,6 +145,16 @@ def uri_path(uri: str) -> Path:
     return Path(url2pathname(raw))
 
 
+def utf16_column(line: str, units: int) -> int:
+    """Translate an LSP UTF-16 offset to a zero-based character offset."""
+    if line.isascii() and 0 <= units <= len(line):
+        return units
+    encoded = line.encode("utf-16-le")
+    if not 0 <= units * 2 <= len(encoded):
+        raise ValueError("UTF-16 column is outside the document")
+    return len(encoded[: units * 2].decode("utf-16-le"))
+
+
 def uri_key(uri: str) -> str:
     if uri.startswith("file://"):
         return os.path.normcase(str(uri_path(uri).resolve()))
@@ -177,6 +187,7 @@ class LspClient:
         self.root, self.binary = root, binary
         self.server = Path(binary).stem.lower()
         self.inferred_js_configured = False
+        self.supports_formatting = False
         self._configuration: dict[str, dict[str, str]] = {}
         self.process: asyncio.subprocess.Process | None = None
         self.transport: asyncio.SubprocessTransport | None = None
@@ -234,7 +245,7 @@ class LspClient:
         self.transport = transport
         self.process = asyncio.subprocess.Process(transport, protocol, loop)
         self.reader = asyncio.create_task(self._read())
-        await self.request(
+        initialized = await self.request(
             "initialize",
             {
                 "processId": None,
@@ -256,6 +267,8 @@ class LspClient:
                 },
             },
         )
+        formatter = initialized["capabilities"].get("documentFormattingProvider")
+        self.supports_formatting = formatter is True or isinstance(formatter, dict)
         await self.notify("initialized", {})
         self.ready = True
 
@@ -559,6 +572,8 @@ class LspPool:
             await client.start()
             if operation == "diagnostics" and path is not None:
                 return await client.check(path, key[1], text)
+            if operation == "textDocument/formatting" and not client.supports_formatting:
+                raise LspError(f"{client.server} does not support document formatting")
             if operation == "textDocument/rename":
                 # Rename ranges must refer to disk, including other open buffers.
                 await client.refresh_open(key[1], None)

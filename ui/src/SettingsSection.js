@@ -16,7 +16,7 @@ import {
 
 import { getLspLensStore } from "./api.js"
 import { syncSettingsHostLabels, translateLensText } from "./i18n.js"
-import { DEFAULT_SETTINGS, validateSettingsInput } from "./utils.js"
+import { BLOCKER_LIMITS, DEFAULT_SETTINGS, TIMEOUT_LIMITS, validateSettingsInput } from "./utils.js"
 
 export const SettingsSection = defineComponent({
   name: "KllSettingsSection",
@@ -91,6 +91,7 @@ export const SettingsSection = defineComponent({
         {
           type: "button",
           role: "switch",
+          disabled: Boolean(store && store.state.settingsSaving),
           "aria-checked": String(active),
           "aria-label": tr(labelKey, null),
           class: ["kll-toggle", active ? "is-on" : ""],
@@ -127,8 +128,8 @@ export const SettingsSection = defineComponent({
           auto_diagnostics: autoDiagVal.value,
           commit_guard: commitGuardVal.value,
           dock_overlay_visible: dockVisibleVal.value,
-          timeout_ms: Math.round(timeoutNum),
-          max_blockers: Math.round(blockersNum),
+          timeout_ms: timeoutNum,
+          max_blockers: blockersNum,
         })
         dirty.value = false
         syncFormFromSettings(saved)
@@ -252,9 +253,9 @@ export const SettingsSection = defineComponent({
                   default: () =>
                     h("input", {
                       type: "number",
-                      min: "500",
-                      max: "60000",
-                      step: "250",
+                      ...TIMEOUT_LIMITS,
+                      step: "1",
+                      disabled: Boolean(store && store.state.settingsSaving),
                       class: "kll-input kll-mono kll-settings__num",
                       value: timeoutInput.value,
                       "aria-label": tr("settings.timeout.title", null),
@@ -278,9 +279,9 @@ export const SettingsSection = defineComponent({
                   default: () =>
                     h("input", {
                       type: "number",
-                      min: "1",
-                      max: "50",
+                      ...BLOCKER_LIMITS,
                       step: "1",
+                      disabled: Boolean(store && store.state.settingsSaving),
                       class: "kll-input kll-mono kll-settings__num",
                       value: maxBlockersInput.value,
                       "aria-label": tr("settings.maxBlockers.title", null),

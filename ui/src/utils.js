@@ -14,6 +14,14 @@ export const DEFAULT_SETTINGS = Object.freeze({
   dock_overlay_visible: true,
 })
 
+export const TIMEOUT_LIMITS = Object.freeze({ min: 500, max: 30000 })
+export const BLOCKER_LIMITS = Object.freeze({ min: 1, max: 30 })
+
+function normalizeLimit(value, limits, fallback) {
+  if (!Number.isFinite(value)) return fallback
+  return Math.min(limits.max, Math.max(limits.min, Math.round(value)))
+}
+
 const SEVERITY_RANK = Object.freeze({
   error: 0,
   warning: 1,
@@ -33,12 +41,8 @@ export function normalizeSettings(raw) {
         : DEFAULT_SETTINGS.auto_diagnostics,
     commit_guard:
       typeof src.commit_guard === "boolean" ? src.commit_guard : DEFAULT_SETTINGS.commit_guard,
-    timeout_ms: Number.isFinite(timeoutNum)
-      ? Math.min(60000, Math.max(500, Math.round(timeoutNum)))
-      : DEFAULT_SETTINGS.timeout_ms,
-    max_blockers: Number.isFinite(blockersNum)
-      ? Math.min(50, Math.max(1, Math.round(blockersNum)))
-      : DEFAULT_SETTINGS.max_blockers,
+    timeout_ms: normalizeLimit(timeoutNum, TIMEOUT_LIMITS, DEFAULT_SETTINGS.timeout_ms),
+    max_blockers: normalizeLimit(blockersNum, BLOCKER_LIMITS, DEFAULT_SETTINGS.max_blockers),
     dock_overlay_visible:
       typeof src.dock_overlay_visible === "boolean"
         ? src.dock_overlay_visible
@@ -46,13 +50,12 @@ export function normalizeSettings(raw) {
   }
 }
 
+function inRange(value, limits) {
+  return Number.isInteger(value) && value >= limits.min && value <= limits.max
+}
+
 export function validateSettingsInput(timeoutMs, maxBlockers) {
-  const timeout = Number(timeoutMs)
-  const blockers = Number(maxBlockers)
-  if (!Number.isFinite(timeout) || !Number.isFinite(blockers)) return false
-  if (timeout < 500 || timeout > 60000) return false
-  if (blockers < 1 || blockers > 50) return false
-  return true
+  return inRange(timeoutMs, TIMEOUT_LIMITS) && inRange(maxBlockers, BLOCKER_LIMITS)
 }
 
 export function formatLatencyMs(ms) {
@@ -345,7 +348,7 @@ export function groupDiagnosticsByFile(diagnostics, severityFilter, searchQuery)
     if (sev !== "all" && itemSev !== sev) continue
     const pathStr = typeof item.path === "string" ? item.path : ""
     const msgStr = typeof item.message === "string" ? item.message : ""
-    const codeStr = typeof item.code === "string" ? item.code : ""
+    const codeStr = String(item.code ?? "")
     const srcStr = typeof item.source === "string" ? item.source : ""
     if (needle) {
       const hay = `${pathStr} ${msgStr} ${codeStr} ${srcStr}`.toLowerCase()

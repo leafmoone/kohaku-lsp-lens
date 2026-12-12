@@ -152,6 +152,10 @@ class ReadArgs(OutlineArgs):
         return self
 
 
+class FormatArgs(OutlineArgs):
+    apply: bool
+
+
 class RenameArgs(OutlineArgs):
     line: int = Field(ge=1)
     column: int = Field(ge=1)
