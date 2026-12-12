@@ -3,6 +3,7 @@ import asyncio
 import re
 from codecs import BOM_UTF8
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from kohakuterrarium.utils.logging import get_logger
@@ -286,28 +287,65 @@ def imports(tree: ast.Module, module: str, package: bool) -> dict[str, tuple[str
     }
 
 
+@lru_cache(maxsize=512)
+def _python_index(path: Path, module: str, mtime_ns: int, size: int):
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+    names = [
+        (
+            n.id,
+            n.lineno,
+            n.col_offset + 1,
+            "store" if isinstance(n.ctx, ast.Store) else "name",
+        )
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Name)
+    ]
+    names.extend(
+        (
+            n.attr,
+            n.lineno,
+            (
+                n.end_col_offset - len(n.attr.encode())
+                if n.end_col_offset
+                else n.col_offset
+            )
+            + 1,
+            "attr",
+        )
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute)
+    )
+    return (
+        flatten(ast_symbols(tree)),
+        imports(tree, module, path.stem == "__init__"),
+        names,
+    )
+
+
+def _file_index(path: Path, module: str):
+    stamp = path.stat()
+    return _python_index(path, module, stamp.st_mtime_ns, stamp.st_size)
+
+
 def local_navigation(
     root: Path, args: NavigationArgs, path: Path | None, language: str, name: str
 ) -> dict:
     found = []
     target: tuple[str, str] | None = None
     if language == "python" and path is not None and args.action != "workspace_symbol":
-        parsed = ast.parse(path.read_text(encoding="utf-8-sig"))
-        target = imports(parsed, module_name(root, path), path.stem == "__init__").get(
-            name
-        )
-        if target is None and any(s.name == name for s in ast_symbols(parsed)):
-            target = module_name(root, path), name
+        module = module_name(root, path)
+        nodes, imported, _ = _file_index(path, module)
+        target = imported.get(name)
+        if target is None and any(s.qualname == name for s in nodes):
+            target = module, name
     for p in files(root, {language}):
-        text = p.read_text(encoding="utf-8-sig")
         rel = p.relative_to(root).as_posix()
         if language == "python":
+            module = module_name(root, p)
             try:
-                tree = ast.parse(text)
-                nodes = flatten(ast_symbols(tree))
+                nodes, imported, names = _file_index(p, module)
             except SyntaxError:
                 continue  # An invalid file cannot supply a reliable AST location.
-            module = module_name(root, p)
             definitions = (
                 name if target is None else target[1] if target[0] == module else None
             )
@@ -318,11 +356,7 @@ def local_navigation(
             )
             if target is not None:
                 aliases.update(
-                    alias
-                    for alias, origin in imports(
-                        tree, module, p.stem == "__init__"
-                    ).items()
-                    if origin == target
+                    alias for alias, origin in imported.items() if origin == target
                 )
             if args.action != "references":
                 found.extend(
@@ -343,30 +377,18 @@ def local_navigation(
                 )
                 if args.action == "definition":
                     found.extend(
-                        {"path": rel, "line": n.lineno, "column": n.col_offset + 1}
-                        for n in ast.walk(tree)
-                        if isinstance(n, ast.Name)
-                        and n.id == definitions
-                        and isinstance(n.ctx, ast.Store)
+                        {"path": rel, "line": line, "column": col}
+                        for symbol, line, col, kind in names
+                        if kind == "store" and symbol == definitions
                     )
             else:
                 found.extend(
-                    {
-                        "path": rel,
-                        "line": n.lineno,
-                        "column": n.end_col_offset - len(n.attr.encode()) + 1
-                        if isinstance(n, ast.Attribute) and n.end_col_offset
-                        else n.col_offset + 1,
-                    }
-                    for n in ast.walk(tree)
-                    if (isinstance(n, ast.Name) and n.id in aliases)
-                    or (
-                        target is None
-                        and isinstance(n, ast.Attribute)
-                        and n.attr in aliases
-                    )
+                    {"path": rel, "line": line, "column": col}
+                    for symbol, line, col, kind in names
+                    if symbol in aliases and (kind != "attr" or target is None)
                 )
         elif name:
+            text = p.read_text(encoding="utf-8-sig")
             needle = re.compile(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])")
             for i, line in enumerate(text.splitlines(), 1):
                 found.extend(

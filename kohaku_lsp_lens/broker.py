@@ -1,5 +1,5 @@
 import asyncio
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -38,6 +38,8 @@ from .runners import (
 
 type Fingerprint = tuple[str, str, str, str, str]
 type FileStamp = tuple[int, int]
+
+_COLD_WORKSPACE_LIMIT = 16
 
 
 def fingerprint(d: DiagnosticItem) -> Fingerprint:
@@ -145,9 +147,7 @@ def _reconcile_file_introduced(ws: Workspace, rel: str, check: Check) -> int:
             f = fingerprint(d)
             if remaining[f]:
                 remaining[f] -= 1
-                kept.append(
-                    next(x for x in check.diagnostics if fingerprint(x) == f)
-                )
+                kept.append(next(x for x in check.diagnostics if fingerprint(x) == f))
             elif d.source in check.failures or d.source not in check.runners:
                 kept.append(d)
             else:
@@ -170,7 +170,7 @@ class Delta:
 class Broker:
     def __init__(self) -> None:
         self.pool = LspPool()
-        self.workspaces: dict[Path, Workspace] = {}
+        self.workspaces: OrderedDict[Path, Workspace] = OrderedDict()
         self.recent: Path | None = None
 
     def settings(self) -> LensSettings:
@@ -194,9 +194,21 @@ class Broker:
             _read_settings.cache_clear()
             return updated
 
+    def _trim_cold(self) -> None:
+        if len(self.workspaces) <= _COLD_WORKSPACE_LIMIT:
+            return
+        cold = [root for root, ws in self.workspaces.items() if not ws.members and not ws.observers]
+        for root in cold[:-_COLD_WORKSPACE_LIMIT]:
+            del self.workspaces[root]
+            if self.recent == root:
+                self.recent = next(reversed(self.workspaces), None)
+
     def workspace(self, root: Path) -> Workspace:
         if root not in self.workspaces:
             self.workspaces[root] = Workspace()
+            self._trim_cold()
+        else:
+            self.workspaces.move_to_end(root)
         return self.workspaces[root]
 
     def root(self, explicit: str | None, session: str | None) -> Path | None:
@@ -224,7 +236,9 @@ class Broker:
         return self.recent
 
     def register(self, owner: object, binding: Binding) -> Binding:
-        ws = self.workspace(binding.root)
+        ws = self.workspaces.get(binding.root)
+        if ws is None:
+            ws = self.workspaces[binding.root] = Workspace()
         key = owner, binding.session, binding.agent
         if key not in ws.members:
             ws.members[key] = binding
@@ -232,24 +246,28 @@ class Broker:
         return ws.members[key]
 
     def attached(self, owner: object, binding: Binding) -> bool:
+        ws = self.workspaces.get(binding.root)
         return (
-            self.workspace(binding.root).members.get(
-                (owner, binding.session, binding.agent)
-            )
-            is binding
+            ws is not None
+            and ws.members.get((owner, binding.session, binding.agent)) is binding
         )
 
     def detach(self, owner: object, binding: Binding) -> bool:
-        ws = self.workspace(binding.root)
-        if not self.attached(owner, binding):
+        ws = self.workspaces.get(binding.root)
+        if ws is None or not self.attached(owner, binding):
             return False
         del ws.members[owner, binding.session, binding.agent]
         binding.released.set()
         ws.binding_epoch += 1
-        return not ws.bindings()
+        if ws.members or ws.observers:
+            return False
+        self.workspaces.move_to_end(binding.root)
+        self._trim_cold()
+        return True
 
     async def stop_unowned_workspace(self, root: Path) -> None:
-        if not self.workspace(root).bindings():
+        ws = self.workspaces.get(root)
+        if ws is None or not ws.bindings():
             await self.pool.stop_workspace(root)
 
     async def unregister(self, owner: object, binding: Binding) -> None:
@@ -321,6 +339,8 @@ class Broker:
         environment: ToolEnvironment,
     ) -> LensStatusResponse:
         aggregate = root == "__all__"
+        if isinstance(root, Path) and root in self.workspaces:
+            self.workspaces.move_to_end(root)
         summaries = []
         for path, ws in self.workspaces.items():
             rows = [d for group in ws.diagnostics.values() for d in group]

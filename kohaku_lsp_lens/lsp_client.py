@@ -135,6 +135,10 @@ class LspError(RuntimeError):
     pass
 
 
+class TransportError(LspError):
+    pass
+
+
 def project_root(workspace_root: Path, path: Path, language: str) -> Path:
     if language != "rust":
         return workspace_root
@@ -158,15 +162,27 @@ class LspClient:
         self.reader: asyncio.Task | None = None
         self.seq = 0
         self.pending: dict[int, asyncio.Future] = {}
-        self.documents: dict[str, tuple[int, str]] = {}
+        self.open_documents: dict[str, tuple[str, int, str]] = {}
+        self.ready = False
         self.diagnostics: dict[str, dict] = {}
         self.changed = asyncio.Event()
         self.lock = asyncio.Lock()
         self.last_latency_ms: float | None = None
         self.idle: asyncio.TimerHandle | None = None
 
+    @property
+    def documents(self) -> dict[str, tuple[int, str]]:
+        """Snapshot by the original wire URIs, independent of platform cache keys."""
+        return {
+            uri: (version, text) for uri, version, text in self.open_documents.values()
+        }
+
     async def start(self) -> None:
         if self.process is not None:
+            if not self.ready:
+                raise TransportError(
+                    "Language server initialization or document sync was interrupted"
+                )
             return
         loop = asyncio.get_running_loop()
         program, *args = command(self.binary, SERVER_ARGS[self.server])
@@ -216,17 +232,23 @@ class LspClient:
             },
         )
         await self.notify("initialized", {})
+        self.ready = True
 
     async def _write(self, value: dict) -> None:
         if self.process is None or self.process.stdin is None:
-            raise LspError("Language server is not running")
+            raise TransportError("Language server is not running")
         data = json.dumps({"jsonrpc": "2.0", **value}, ensure_ascii=False).encode()
-        self.process.stdin.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
-        await self.process.stdin.drain()
+        try:
+            self.process.stdin.write(
+                f"Content-Length: {len(data)}\r\n\r\n".encode() + data
+            )
+            await self.process.stdin.drain()
+        except OSError as exc:
+            raise TransportError("Language server input stream closed") from exc
 
     async def request(self, method: str, params: Any) -> Any:
         if self.reader is None or self.reader.done():
-            raise LspError("Language server closed its stream")
+            raise TransportError("Language server closed its stream")
         self.seq += 1
         key = self.seq
         future = asyncio.get_running_loop().create_future()
@@ -234,6 +256,12 @@ class LspClient:
         try:
             await self._write({"id": key, "method": method, "params": params})
             return await future
+        except asyncio.CancelledError:
+            if self.ready and self.process and self.process.returncode is None:
+                with suppress(TransportError, TimeoutError):
+                    async with asyncio.timeout(0.2):
+                        await self.notify("$/cancelRequest", {"id": key})
+            raise
         finally:
             self.pending.pop(key, None)
 
@@ -284,7 +312,7 @@ class LspClient:
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(
-                        LspError(f"Language server stream closed: {exc}")
+                        TransportError(f"Language server stream closed: {exc}")
                     )
             self.changed.set()
 
@@ -308,18 +336,22 @@ class LspClient:
             )
             self.inferred_js_configured = True
         uri = path.as_uri()
+        key = uri_key(uri)
         if language == "python":
             # Lens reads from disk, not unsaved buffers. Retain one overlay so
             # Pyright does not mix types from disk with stale open dependencies.
-            for previous in tuple(self.documents):
-                if previous != uri:
+            for previous in tuple(self.open_documents):
+                if previous != key:
                     await self.close_document(previous)
-        old = self.documents.get(uri)
-        if old and old[1] == text:
-            return uri, old[0]
-        version = old[0] + 1 if old else 1
-        self.documents[uri] = (version, text)
-        self.diagnostics.pop(uri_key(uri), None)
+        old = self.open_documents.get(key)
+        if old:
+            uri = old[0]
+            if old[2] == text:
+                return uri, old[1]
+        version = old[1] + 1 if old else 1
+        self.diagnostics.pop(key, None)
+        # A cancelled notification sequence leaves the server's overlay uncertain.
+        self.ready = False
         if old:
             await self.notify(
                 "textDocument/didChange",
@@ -346,22 +378,27 @@ class LspClient:
                     }
                 },
             )
+        self.open_documents[key] = (uri, version, text)
+        self.ready = True
         return uri, version
 
-    async def close_document(self, uri: str) -> None:
-        self.documents.pop(uri)
-        self.diagnostics.pop(uri_key(uri), None)
+    async def close_document(self, key: str) -> None:
+        uri, _, _ = self.open_documents[key]
+        self.ready = False
         await self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        del self.open_documents[key]
+        self.diagnostics.pop(key, None)
+        self.ready = True
 
     async def refresh_open(self, language: str, paths: set[Path] | None) -> None:
-        for uri in tuple(self.documents):
+        for key, (uri, _, _) in tuple(self.open_documents.items()):
             path = uri_path(uri)
             if paths is not None and path not in paths:
                 continue
             if path.is_file():
                 await self.update(path, language, path.read_bytes().decode("utf-8-sig"))
             else:
-                await self.close_document(uri)
+                await self.close_document(key)
 
     async def check(self, path: Path, language: str, text: str) -> list[dict]:
         start = perf_counter()
@@ -380,12 +417,14 @@ class LspClient:
         while True:
             self.changed.clear()
             if self.reader is None or self.reader.done():
-                raise LspError("Language server exited before publishing diagnostics")
+                raise TransportError(
+                    "Language server exited before publishing diagnostics"
+                )
             packet = self.diagnostics.get(uri)
-            if packet is not None and packet.get("version", 1) == version:
+            if packet is not None and packet.get("version", version) == version:
                 await asyncio.sleep(0.12)
                 candidate = self.diagnostics.get(uri, packet)
-                if candidate.get("version", 1) == version:
+                if candidate.get("version", version) == version:
                     self.last_latency_ms = (perf_counter() - start) * 1000
                     return candidate["diagnostics"]
             await self.changed.wait()
@@ -435,7 +474,7 @@ type PoolKey = tuple[Path, str, str]
 class LspPool:
     def __init__(self) -> None:
         self.clients: dict[PoolKey, LspClient] = {}
-        self.stopping: set[Path | None] = set()
+        self.stopping: dict[Path | None, asyncio.Task[int]] = {}
         self.owners: dict[PoolKey, set[Path]] = {}
 
     async def call(
@@ -496,22 +535,35 @@ class LspPool:
                 # Rename ranges must refer to disk, including other open buffers.
                 await client.refresh_open(key[1], None)
             if path is not None:
-                await client.update(path, key[1], text)
+                uri, _ = await client.update(path, key[1], text)
+                if "textDocument" in params:
+                    params = {
+                        **params,
+                        "textDocument": {**params["textDocument"], "uri": uri},
+                    }
             start = perf_counter()
             result = await client.request(operation, params)
             client.last_latency_ms = (perf_counter() - start) * 1000
             return result
-        except (ValueError, LspError, OSError, asyncio.CancelledError):
-            await client.close()
-            self.clients.pop(key)
-            self.owners.pop(key, None)
+        except (ValueError, LspError, OSError, asyncio.CancelledError) as exc:
+            if (
+                not client.ready
+                or isinstance(exc, TransportError)
+                or client.reader is None
+                or client.reader.done()
+                or client.process is None
+                or client.process.returncode is not None
+            ):
+                await client.close()
+                self.clients.pop(key)
+                self.owners.pop(key, None)
             raise
         finally:
             if self.clients.get(key) is client:
                 loop = asyncio.get_running_loop()
                 idle = loop.call_later(
                     300,
-                    lambda: loop.create_task(self._expire(key, client, False, idle)),
+                    lambda: loop.create_task(self._expire(key, client, idle)),
                 )
                 client.idle = idle
 
@@ -519,15 +571,10 @@ class LspPool:
         self,
         key: PoolKey,
         client: LspClient,
-        only_unowned: bool,
-        idle: asyncio.TimerHandle | None,
+        idle: asyncio.TimerHandle,
     ) -> bool:
         async with client.lock:
-            if (
-                self.clients.get(key) is not client
-                or (only_unowned and self.owners[key])
-                or (idle is not None and client.idle is not idle)
-            ):
+            if self.clients.get(key) is not client or client.idle is not idle:
                 return False
             await client.close()
             self.clients.pop(key)
@@ -565,9 +612,9 @@ class LspPool:
                                 },
                             )
                             for p in paths:
-                                uri = p.as_uri()
-                                if uri in client.documents:
-                                    await client.close_document(uri)
+                                doc_key = uri_key(p.as_uri())
+                                if doc_key in client.open_documents:
+                                    await client.close_document(doc_key)
 
     async def stop_workspace(self, root: Path) -> int:
         return await self._stop(root)
@@ -576,26 +623,30 @@ class LspPool:
         return await self._stop(None)
 
     async def _stop(self, root: Path | None) -> int:
-        if root in self.stopping:
-            return 0
-        self.stopping.add(root)
-        try:
-            targets = []
-            for key, client in self.clients.items():
+        task = self.stopping.get(root)
+        if task is None:
+            task = self.stopping[root] = asyncio.create_task(self._shutdown(root))
+        return await asyncio.shield(task)
+
+    async def _shutdown(self, root: Path | None) -> int:
+        async def release(key: PoolKey, client: LspClient) -> bool:
+            async with client.lock:
+                if self.clients.get(key) is not client:
+                    return False
                 owners = self.owners[key]
-                if root is None:
-                    targets.append((key, client))
-                elif root in owners:
-                    owners.remove(root)
-                    if not owners:
-                        targets.append((key, client))
-            return sum(
-                await asyncio.gather(
-                    *(
-                        self._expire(key, client, root is not None, None)
-                        for key, client in targets
-                    )
-                )
-            )
+                if root is not None and owners != {root}:
+                    owners.discard(root)
+                    return False
+                await client.close()
+                del self.clients[key], self.owners[key]
+                return True
+
+        try:
+            targets = [
+                (k, c)
+                for k, c in self.clients.items()
+                if root is None or root in self.owners[k]
+            ]
+            return sum(await asyncio.gather(*(release(k, c) for k, c in targets)))
         finally:
-            self.stopping.remove(root)
+            del self.stopping[root]

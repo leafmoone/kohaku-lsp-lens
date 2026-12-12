@@ -12,16 +12,43 @@ import { defineExtension } from "@kohakuterrarium/ui-sdk"
 import { disposeLspLensStore, initLspLensStore } from "./src/api.js"
 import { DiagGraphBadge, DockDiagnosticsOverlay } from "./src/DockDiagnosticsOverlay.js"
 
-const LazyInspectorTab = defineAsyncComponent(() =>
-  import("./src/InspectorTab.js").then((mod) => mod.InspectorTab),
-)
-
-const LazySettingsSection = defineAsyncComponent(() =>
-  import("./src/SettingsSection.js").then((mod) => mod.SettingsSection),
-)
+async function importUiModule(kt, relPath, relativeFallback) {
+  let url = ""
+  if (kt && typeof kt.assetUrl === "function") {
+    try {
+      url = kt.assetUrl(relPath)
+    } catch (_noToken) {
+      url = ""
+    }
+  }
+  if (!url) {
+    return relativeFallback()
+  }
+  try {
+    return await import(/* @vite-ignore */ url)
+  } catch (_first) {
+    if (typeof kt.freshAssetUrl !== "function") {
+      throw _first
+    }
+    const freshUrl = await kt.freshAssetUrl(relPath)
+    return import(/* @vite-ignore */ freshUrl)
+  }
+}
 
 export default defineExtension((kt) => {
   const store = initLspLensStore(kt)
+
+  const LazyInspectorTab = defineAsyncComponent(() =>
+    importUiModule(kt, "src/InspectorTab.js", () => import("./src/InspectorTab.js")).then(
+      (mod) => mod.InspectorTab,
+    ),
+  )
+
+  const LazySettingsSection = defineAsyncComponent(() =>
+    importUiModule(kt, "src/SettingsSection.js", () => import("./src/SettingsSection.js")).then(
+      (mod) => mod.SettingsSection,
+    ),
+  )
 
   kt.registerOverlay("stage", DockDiagnosticsOverlay)
   kt.registerTab("inspector", LazyInspectorTab)
