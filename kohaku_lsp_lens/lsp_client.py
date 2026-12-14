@@ -9,9 +9,10 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import suppress
+from importlib.util import find_spec
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -69,6 +70,25 @@ def _discover_python_executable(root: Path) -> Path | None:
             if candidate.is_file():
                 return candidate
     return None
+
+
+class _PythonSettings(TypedDict):
+    pythonPath: str
+    analysis: NotRequired[dict[str, list[str]]]
+
+
+def _python_configuration(root: Path) -> dict[str, _PythonSettings]:
+    python = _discover_python_executable(root)
+    if python is not None:
+        return {"python": {"pythonPath": str(python)}}
+    if not (root / "kohaku.yaml").is_file():
+        return {}
+    # KT Desktop loads its packages separately from the host interpreter.
+    settings: _PythonSettings = {"pythonPath": sys.executable}
+    spec = find_spec("kohakuterrarium")
+    if spec is not None and spec.origin:
+        settings["analysis"] = {"extraPaths": [str(Path(spec.origin).parent.parent)]}
+    return {"python": settings}
 
 
 def npm_modules(shim: Path) -> Path:
@@ -188,7 +208,7 @@ class LspClient:
         self.server = Path(binary).stem.lower()
         self.inferred_js_configured = False
         self.supports_formatting = False
-        self._configuration: dict[str, dict[str, str]] = {}
+        self._configuration: dict[str, _PythonSettings] = {}
         self.process: asyncio.subprocess.Process | None = None
         self.transport: asyncio.SubprocessTransport | None = None
         self.reader: asyncio.Task | None = None
@@ -226,9 +246,9 @@ class LspClient:
                 "procMacro": {"enable": False},
             }
         elif self.server in SERVERS["python"]:
-            python = await asyncio.to_thread(_discover_python_executable, self.root)
-            if python is not None:
-                self._configuration["python"] = {"pythonPath": str(python)}
+            self._configuration = await asyncio.to_thread(
+                _python_configuration, self.root
+            )
         elif self.server == "typescript-language-server":
             sdk = await asyncio.to_thread(tsserver_path, self.binary)
             if sdk is not None:
