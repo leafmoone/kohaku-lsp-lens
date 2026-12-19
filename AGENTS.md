@@ -2,11 +2,11 @@
 
 ## 项目入口与职责边界
 - 项目名称：`kohaku-lsp-lens`（面向 KohakuTerrarium 2.2+ 的编辑后实时增量诊断自修、热启动 LSP 语言服务池、省 Token 符号大纲导航与可视化诊断面板扩展包）。
-- 核心入口：`kohaku.yaml`（KT 扩展清单，`plugins:` + `ui:` SDK `>=1.2,<2`）、`kohaku_lsp_lens/`（插件钩子、双通道诊断运行器、常驻 LSP 客户端池、4 个代码智能工具与 FastAPI 状态/扫描/大纲接口）、`ui/`（前端诊断工作台 Tab、会话 Dock 实时健康浮条与设置面板）。
+- 核心入口：`kohaku.yaml`（KT 扩展清单，`plugins:` + `ui:` SDK `>=1.2,<2`）、`kohaku_lsp_lens/`（插件钩子、双通道诊断运行器、常驻 LSP 客户端池、6 个代码智能工具 `lsp_diagnostics`/`lsp_outline`/`lsp_read_symbol`/`lsp_navigation`/`lsp_rename`/`lsp_format` 与 FastAPI 状态/扫描/大纲接口）、`ui/`（前端诊断工作台 Tab、会话 Dock 实时健康浮条与设置面板）。
 - 团队协作分工：
-  - 主控代理（`kt-skin-2`）：架构规划、跨端契约冻结、只读代码审查（Reviewer）、真机集成验证与交付沟通。
-  - 后端代理（`kt-cu-Back-end`）：唯一负责 `kohaku_lsp_lens/`、`pyproject.toml`、`kohaku.yaml`、`README.md`、`creatures/` 与 `tests/` 后端真实集成测试。
-  - 前端代理（`kt-front-end`）：唯一负责 `ui/`（ESM 入口、CSS 样式、三语 `i18n`、诊断工作台与 Dock 浮窗）及前端单测与语法校验。
+  - 主控代理：架构规划、跨端契约冻结、只读代码审查（Reviewer）、真机集成验证与交付沟通。
+  - 后端代理：唯一负责 `kohaku_lsp_lens/`、`pyproject.toml`、`kohaku.yaml`、`README.md`、`creatures/` 与 `tests/` 后端真实集成测试。
+  - 前端代理：唯一负责 `ui/`（ESM 入口、CSS 样式、三语 `i18n`、诊断工作台与 Dock 浮窗）及前端单测与语法校验。
 
 ## 执行与交付约定
 - 代码注释仅使用 English；优先纯函数与严格结构化类型（KT 框架 `BasePlugin`/`BaseTool`/FastAPI 与 LSP 进程管理类除外）；自定义内部函数显式声明所有参数，不使用默认参数值；禁止兜底静默吞错。
