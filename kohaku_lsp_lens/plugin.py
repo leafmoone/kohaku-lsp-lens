@@ -89,9 +89,7 @@ class LspLensPlugin(BasePlugin):
 
     def __init__(self, **options):
         super().__init__()
-        cleaned = LensSettings.model_validate(options).model_dump(exclude_unset=True)
-        self.options = dict(cleaned)
-        self.overrides = dict(cleaned)
+        self.options = LensSettings.model_validate(options).model_dump(exclude_unset=True)
         self.context: PluginContext | None = None
         self.binding: Binding | None = None
         self.pending: dict[object, tuple[Binding, Path, Check] | str] = {}
@@ -100,8 +98,13 @@ class LspLensPlugin(BasePlugin):
         self._cleanups: set[asyncio.Task[None]] = set()
         self._lifecycle = 0
 
-    def refresh_options(self) -> None:
-        self.overrides = dict(self.options)
+    def options_for_child(
+        self, configured: dict, working_dir: str, *, active: bool
+    ) -> dict | None:
+        if not active:
+            return None
+        overrides = {k: self.options[k] for k in self.option_schema() if k in self.options}
+        return {**configured, **overrides} if overrides else None
 
     @classmethod
     def option_schema(cls) -> dict:
@@ -234,10 +237,10 @@ class LspLensPlugin(BasePlugin):
 
     def _settings(self) -> LensSettings:
         base = BROKER.settings()
-        updates = {k: v for k, v in self.overrides.items() if k == "timeout_ms"}
+        updates = {k: v for k, v in self.options.items() if k == "timeout_ms"}
         for key in ("auto_diagnostics", "commit_guard"):
-            if key in self.overrides:
-                updates[key] = getattr(base, key) and self.overrides[key]
+            if key in self.options:
+                updates[key] = getattr(base, key) and self.options[key]
         return base.model_copy(update=updates)
 
     async def pre_tool_execute(self, args: dict, **kwargs) -> dict | None:

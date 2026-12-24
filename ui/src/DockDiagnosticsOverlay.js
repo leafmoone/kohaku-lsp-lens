@@ -220,6 +220,10 @@ export const DockDiagnosticsOverlay = defineComponent({
       return true
     })
 
+    watch(isVisible, (visible, _previous, onCleanup) => {
+      if (visible) onCleanup(store.subscribeBlockers(tr))
+    }, { immediate: true })
+
     const metrics = computed(() => {
       const status = store ? store.state.status : null
       const preferred = store ? store.resolveEffectiveWorkspace() : ALL_WORKSPACES_VALUE

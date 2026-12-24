@@ -1,5 +1,6 @@
 {
   "extension.name": "LSP 透视镜",
+  "alerts.blockers": "STOP：编辑引入新增错误 {count} 个，请查看诊断面板。",
   "dock.title": "LSP 透视镜",
   "dock.errors": "错误",
   "dock.warnings": "警告",

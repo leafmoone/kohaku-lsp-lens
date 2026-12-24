@@ -44,13 +44,16 @@ export const InspectorTab = defineComponent({
     const outlinePathInput = ref("")
     const collapsedNodes = ref({})
 
+    let unsubscribeBlockers
     onMounted(() => {
       if (store) {
+        unsubscribeBlockers = store.subscribeBlockers(tr)
         store.setInspectorActive(true)
       }
     })
 
     onBeforeUnmount(() => {
+      unsubscribeBlockers?.()
       if (store) {
         store.setInspectorActive(false)
       }

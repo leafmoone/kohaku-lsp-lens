@@ -9,6 +9,7 @@ export const SETTINGS_SECTION_ID = "ext:kohaku-lsp-lens/preferences"
 export const BUNDLES = Object.freeze({
   en: Object.freeze({
     "extension.name": "LSP Lens",
+    "alerts.blockers": "STOP: New errors introduced by edits: {count}. Open Diagnostics to review.",
     "dock.title": "LSP Lens",
     "dock.errors": "Errors",
     "dock.warnings": "Warnings",
@@ -121,6 +122,7 @@ export const BUNDLES = Object.freeze({
   }),
   "zh-CN": Object.freeze({
     "extension.name": "LSP 透视镜",
+    "alerts.blockers": "STOP：编辑引入新增错误 {count} 个，请查看诊断面板。",
     "dock.title": "LSP 透视镜",
     "dock.errors": "错误",
     "dock.warnings": "警告",
@@ -233,6 +235,7 @@ export const BUNDLES = Object.freeze({
   }),
   "zh-TW": Object.freeze({
     "extension.name": "LSP 透視鏡",
+    "alerts.blockers": "STOP：編輯引入新增錯誤 {count} 個，請查看診斷面板。",
     "dock.title": "LSP 透視鏡",
     "dock.errors": "錯誤",
     "dock.warnings": "警告",

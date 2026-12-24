@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
-from kohakuterrarium.api.ext import require_admin
+from kohakuterrarium.api.ext import current_engine, require_admin
 
 from .broker import BROKER
 from .lsp_client import LspError
@@ -27,7 +27,9 @@ async def lifespan(app):
         await BROKER.pool.stop_all()
 
 
-router = APIRouter(dependencies=[Depends(require_admin)], lifespan=lifespan)
+router = APIRouter(
+    dependencies=[Depends(require_admin), Depends(current_engine)], lifespan=lifespan
+)
 
 
 def workspace_root(workspace: str | None, session_id: str | None) -> Path:

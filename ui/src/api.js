@@ -7,6 +7,7 @@
  */
 
 import { effectScope, reactive, watch } from "vue"
+import * as sdk from "@kohakuterrarium/ui-sdk"
 
 import {
   ALL_WORKSPACES_VALUE,
@@ -57,6 +58,47 @@ export function createLspLensStore(kt) {
   let turnEndTimer = null
   let workScope = null
   let visibilityBound = false
+
+  const alertViews = new Set()
+  let lastBlockers = null
+
+  function subscribeBlockers(tr) {
+    alertViews.add(tr)
+    return () => {
+      alertViews.delete(tr)
+      if (!alertViews.size) lastBlockers = null
+    }
+  }
+
+  async function checkBlockers(data, params) {
+    const { notifyDesktop } = sdk
+    if (!alertViews.size || typeof notifyDesktop !== "function") return
+    if (!state.settings.enabled || !state.settings.auto_diagnostics) {
+      lastBlockers = null
+      return
+    }
+    if (!Array.isArray(data?.recent_events)) return
+    const scope = JSON.stringify(params)
+    const previous = lastBlockers?.scope === scope ? lastBlockers.keys : null
+    const keys = new Set()
+    let count = 0
+    // STOP is an auto-check delta, not a persistent diagnostic or a manual scan result.
+    for (const event of data.recent_events) {
+      if (!["write", "multi_edit"].includes(event?.tool_name)) continue
+      if (!Number.isInteger(event.new_errors) || event.new_errors <= 0) continue
+      const key = JSON.stringify([event.timestamp, event.session_id, event.agent_name, event.path])
+      if (previous && !previous.has(key) && !keys.has(key)) count += event.new_errors
+      keys.add(key)
+    }
+    lastBlockers = { scope, keys }
+    if (!count) return
+    const tr = alertViews.values().next().value
+    try {
+      await notifyDesktop(tr("extension.name", null), tr("alerts.blockers", { count }))
+    } catch (err) {
+      console.warn("[kohaku-lsp-lens] Desktop notification failed", err)
+    }
+  }
 
   function resolveEffectiveWorkspace() {
     if (state.manualWorkspace.trim()) return state.manualWorkspace.trim()
@@ -157,6 +199,7 @@ export function createLspLensStore(kt) {
         const normalized = normalizeSettings(data.settings)
         Object.assign(state.settings, normalized)
       }
+      void checkBlockers(data, params)
       return data
     } catch (err) {
       if (!disposed && mine === statusGeneration) {
@@ -380,6 +423,8 @@ export function createLspLensStore(kt) {
 
   function dispose() {
     disposed = true
+    alertViews.clear()
+    lastBlockers = null
     clearPollTimer()
     if (turnEndTimer !== null) {
       clearTimeout(turnEndTimer)
@@ -413,6 +458,7 @@ export function createLspLensStore(kt) {
     setSelectedWorkspace,
     setManualWorkspace,
     setInspectorActive,
+    subscribeBlockers,
     openInspector,
     toggleDockBar,
     hideDockBar,

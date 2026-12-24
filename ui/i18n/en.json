@@ -1,5 +1,6 @@
 {
   "extension.name": "LSP Lens",
+  "alerts.blockers": "STOP: New errors introduced by edits: {count}. Open Diagnostics to review.",
   "dock.title": "LSP Lens",
   "dock.errors": "Errors",
   "dock.warnings": "Warnings",
