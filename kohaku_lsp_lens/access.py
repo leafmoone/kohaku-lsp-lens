@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
+from kohakuterrarium.core.host_resources import host_resources_allowed
 from kohakuterrarium.modules.tool.base import ToolContext
-from kohakuterrarium.terrarium.creature.host_resources import host_resources_allowed
 
 from .runners import infer_under, resolve_target
 

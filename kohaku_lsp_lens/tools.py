@@ -265,6 +265,7 @@ class LensTool(BaseTool):
     def __init__(self, name: str):
         super().__init__()
         self._name = name
+        self.parameters = self.get_parameters_schema()
         self.bind_project: Callable[[Path, ToolContext], Binding] | None = None
 
     def _binding(self, root: Path, context: ToolContext) -> Binding:
@@ -299,11 +300,8 @@ class LensTool(BaseTool):
     def get_parameters_schema(self) -> dict:
         return schema(ARGS[self._name].model_json_schema())
 
-    @property
-    def parameters(self) -> dict:
-        return self.get_parameters_schema()
-
     def to_schema(self) -> ToolSchema:
+        assert self.parameters is not None
         return ToolSchema(
             name=self.tool_name,
             description=self.description,

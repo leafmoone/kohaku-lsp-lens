@@ -1,6 +1,6 @@
 name: kohaku-lsp-lens
 version: 0.1.2
-framework: ">=2.2.0,<3.0.0"
+framework: ">=3.0.0,<4.0.0"
 license: MIT
 author: leafmoone
 description: Local edit diagnostics and language-server navigation for KohakuTerrarium.

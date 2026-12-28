@@ -1,6 +1,7 @@
 import asyncio
 import shlex
 from pathlib import Path
+from typing import cast
 
 from kohakuterrarium.llm.message import TextPart
 from kohakuterrarium.modules.plugin.base import (
@@ -129,10 +130,12 @@ class LspLensPlugin(BasePlugin):
         }
 
     def contribute_tools(self) -> list[BaseTool]:
-        tools = [LensTool(name) for name in DOCS]
-        for tool in tools:
+        tools: list[BaseTool] = []
+        for name in DOCS:
+            tool = cast(LensTool, LensTool(name))
             tool.bind_project = self._attach
-        return list(tools)
+            tools.append(tool)
+        return tools
 
     def doc_topics(self, context: PluginContext | None) -> list[str]:
         return list(DOCS)
