@@ -32,9 +32,9 @@ router = APIRouter(
 )
 
 
-def workspace_root(workspace: str | None, session_id: str | None) -> Path:
+async def workspace_root(workspace: str | None, session_id: str | None) -> Path:
     try:
-        root = BROKER.root(workspace, session_id)
+        root = await asyncio.to_thread(BROKER.root, workspace, None) if workspace else BROKER.root(None, session_id)
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     if root is None:
@@ -49,7 +49,7 @@ async def status(
     if workspace == "__all__":
         return await BROKER.read_status("__all__")
     root = (
-        await asyncio.to_thread(workspace_root, workspace, session_id)
+        await workspace_root(workspace, session_id)
         if workspace
         else BROKER.root(None, session_id)
     )
@@ -63,13 +63,13 @@ async def settings(patch: LensSettings) -> LensSettings:
 
 @router.post("/scan")
 async def scan(body: ScanRequest) -> ScanResponse:
-    root = workspace_root(body.workspace, None)
+    root = await workspace_root(body.workspace, None)
     try:
         return await BROKER.scan(
             root,
             [body.path] if body.path else None,
             body.severity,
-            BROKER.settings().timeout_ms / 1000,
+            (await BROKER.read_settings()).timeout_ms / 1000,
         )
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -79,10 +79,10 @@ async def scan(body: ScanRequest) -> ScanResponse:
 
 @router.get("/outline")
 async def outline(workspace: str, path: str) -> OutlineResponse:
-    root = workspace_root(workspace, None)
+    root = await workspace_root(workspace, None)
     try:
         return await make_outline(
-            BROKER.pool, root, path, BROKER.settings().timeout_ms / 1000
+            BROKER.pool, root, path, (await BROKER.read_settings()).timeout_ms / 1000
         )
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -97,7 +97,7 @@ async def outline(workspace: str, path: str) -> OutlineResponse:
 @router.post("/stop-servers")
 async def stop(body: StopRequest) -> StopResponse:
     count = (
-        await BROKER.pool.stop_workspace(workspace_root(body.workspace, None))
+        await BROKER.pool.stop_workspace(await workspace_root(body.workspace, None))
         if body.workspace
         else await BROKER.pool.stop_all()
     )

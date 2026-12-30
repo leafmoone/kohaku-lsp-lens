@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from collections.abc import Callable
@@ -51,7 +52,14 @@ DOCS = {
 ARGS = dict(
     zip(
         DOCS,
-        (DiagnosticsArgs, OutlineArgs, ReadArgs, NavigationArgs, FormatArgs, RenameArgs),
+        (
+            DiagnosticsArgs,
+            OutlineArgs,
+            ReadArgs,
+            NavigationArgs,
+            FormatArgs,
+            RenameArgs,
+        ),
         strict=True,
     )
 )
@@ -258,6 +266,67 @@ def format_preview(root: Path, file: EditedFile) -> str:
     )
 
 
+def _rename_preview(root: Path, edits: list[EditedFile], total: int) -> str:
+    lines = [f"Rename preview: {total} edits in {len(edits)} files"]
+    for file in edits:
+        rel = file.path.relative_to(root).as_posix()
+        lines.extend(
+            f"{rel}:{e.line}  {single_line(e.old) or '(empty)'} -> {single_line(e.new) or '(empty)'}"
+            for e in file.edits
+        )
+    return "\n".join(lines)
+
+
+def _applied_text(
+    root: Path,
+    edits: list[EditedFile],
+    total: int,
+    notes: list[str],
+    check: ScanResponse,
+) -> str:
+    return "\n".join(
+        [
+            f"Applied {total} edits in {len(edits)} files",
+            *(
+                f"{file.path.relative_to(root).as_posix()} · {len(file.edits)} edits"
+                for file in edits
+            ),
+            *notes,
+            *diagnostics_text(check),
+        ]
+    )
+
+
+# Keep Lens batches from interleaving their guards, snapshot checks and writes.
+_EDIT_LOCK = asyncio.Lock()
+
+
+def _check_edits(edits: list[EditedFile], context: ToolContext) -> ToolResult | None:
+    for file in edits:
+        if blocked := check_edit_guards(file.path, context):
+            return blocked
+    return None
+
+
+def _write_edits(edits: list[EditedFile], context: ToolContext) -> None:
+    # Check the entire batch in the commit worker before touching the first file.
+    for file in edits:
+        if file.path.resolve() != file.path or file.path.read_bytes() != file.original:
+            raise LspError(
+                f"{file.path} changed before applying edits; read it and retry"
+            )
+    for file in edits:
+        file.path.write_bytes(file.content)
+        update_edit_read_state(file.path, context)
+
+
+def _agent_targets(
+    context: ToolContext, values: list[str] | None
+) -> list[tuple[Path, Path]]:
+    root = context.working_dir.resolve()
+    return [agent_target(root, value, context) for value in values or [None]]
+
+
 class LensTool(BaseTool):
     needs_context = True
     path_arguments: ClassVar[dict[str, str]] = {"path": "read", "paths": "read"}
@@ -267,6 +336,11 @@ class LensTool(BaseTool):
         self._name = name
         self.parameters = self.get_parameters_schema()
         self.bind_project: Callable[[Path, ToolContext], Binding] | None = None
+        self.lifecycle: Callable[[], int] | None = None
+
+    def _check_lifecycle(self, started: int | None) -> None:
+        if self.lifecycle is not None and self.lifecycle() != started:
+            raise RuntimeError("LSP Lens session was detached")
 
     def _binding(self, root: Path, context: ToolContext) -> Binding:
         if self.bind_project is not None:
@@ -308,28 +382,63 @@ class LensTool(BaseTool):
             parameters=self.parameters,
         )
 
+    async def _apply_edits(
+        self,
+        edits: list[EditedFile],
+        context: ToolContext,
+        binding: Binding,
+        started: int | None,
+    ) -> ToolResult | None:
+        async with _EDIT_LOCK:
+            self._check_lifecycle(started)
+            binding.check_active()
+            blocked = await asyncio.to_thread(_check_edits, edits, context)
+            if blocked is not None:
+                return blocked
+            self._check_lifecycle(started)
+            binding.check_active()
+            # A cancelled await cannot stop a worker already writing to disk.
+            # Keep the lock until that worker finishes, even on cancellation.
+            commit = asyncio.create_task(
+                asyncio.to_thread(_write_edits, edits, context)
+            )
+            try:
+                await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                await commit
+                raise
+        self._check_lifecycle(started)
+        binding.check_active()
+        return None
+
     async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
         context = kwargs.get("context")
         if not isinstance(context, ToolContext):
             return ToolResult(error="LSP Lens requires an agent workspace")
-        root = context.working_dir.resolve()
-        settings = BROKER.settings()
+        started = self.lifecycle() if self.lifecycle is not None else None
+        settings = await BROKER.read_settings()
         timeout = settings.timeout_ms / 1000
         if not settings.enabled:
             return ToolResult(error="LSP Lens is disabled")
         data = ARGS[self._name].model_validate(tool_args(self._name, args))
+        paths = (
+            data.paths
+            if isinstance(data, DiagnosticsArgs)
+            else ([data.path] if data.path is not None else None)
+        )
+        resolved = await asyncio.to_thread(_agent_targets, context, paths)
+        self._check_lifecycle(started)
         if isinstance(data, DiagnosticsArgs):
-            resolved = [
-                agent_target(root, value, context) for value in data.paths or [None]
-            ]
             result = await BROKER.scan_bound(
                 [(self._binding(r, context), p) for r, p in resolved],
                 data.severity,
                 timeout,
             )
-            output = "\n".join(diagnostics_text(result))
+            output = await asyncio.to_thread(
+                lambda: "\n".join(diagnostics_text(result))
+            )
         else:
-            project, path = agent_target(root, data.path, context)
+            project, path = resolved[0]
             binding = self._binding(project, context)
             if isinstance(data, ReadArgs):
                 names = [data.symbol] if data.symbol is not None else data.symbols
@@ -350,23 +459,15 @@ class LensTool(BaseTool):
                         else "No rename edits returned."
                     )
                 elif isinstance(data, FormatArgs) and not data.apply:
-                    output = format_preview(project, edits[0])
+                    output = await asyncio.to_thread(format_preview, project, edits[0])
                 elif not data.apply:
-                    lines = [f"Rename preview: {total} edits in {len(edits)} files"]
-                    for file in edits:
-                        rel = file.path.relative_to(project).as_posix()
-                        lines.extend(
-                            f"{rel}:{e.line}  {single_line(e.old) or '(empty)'} -> {single_line(e.new) or '(empty)'}"
-                            for e in file.edits
-                        )
-                    output = "\n".join(lines)
+                    output = await asyncio.to_thread(
+                        _rename_preview, project, edits, total
+                    )
                 else:
-                    for file in edits:
-                        if blocked := check_edit_guards(file.path, context):
-                            return blocked
-                    for file in edits:
-                        file.path.write_bytes(file.content)
-                        update_edit_read_state(file.path, context)
+                    blocked = await self._apply_edits(edits, context, binding, started)
+                    if blocked is not None:
+                        return blocked
                     notes = []
                     try:
                         await BROKER.pool.refresh_workspace(
@@ -376,27 +477,26 @@ class LensTool(BaseTool):
                         notes.append(
                             f"check-incomplete: Could not sync open files: {exc or type(exc).__name__}"
                         )
+                    binding.check_active()
                     check = await BROKER.scan_bound(
                         [(binding, file.path) for file in edits], "all", timeout
                     )
-                    output = "\n".join(
-                        [
-                            f"Applied {total} edits in {len(edits)} files",
-                            *(
-                                f"{file.path.relative_to(project).as_posix()} · {len(file.edits)} edits"
-                                for file in edits
-                            ),
-                            *notes,
-                            *diagnostics_text(check),
-                        ]
+                    output = await asyncio.to_thread(
+                        _applied_text, project, edits, total, notes, check
                     )
             elif isinstance(data, OutlineArgs):
                 tree = await outline(BROKER.pool, binding, str(path), timeout)
-                output = "\n".join(outline_text(tree))
+                output = await asyncio.to_thread(lambda: "\n".join(outline_text(tree)))
             else:
                 args_at_root = data.model_copy(
                     update={"path": str(path) if data.path else None}
                 )
-                result = await navigation(BROKER.pool, binding, args_at_root, timeout)
-                output = "\n".join(navigation_text(project, path, args_at_root, result))
+                found = await navigation(BROKER.pool, binding, args_at_root, timeout)
+                output = await asyncio.to_thread(
+                    lambda: "\n".join(
+                        navigation_text(project, path, args_at_root, found)
+                    )
+                )
+            binding.check_active()
+        self._check_lifecycle(started)
         return ToolResult(output=output, exit_code=0)

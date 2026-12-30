@@ -27,6 +27,7 @@ from .models import (
 from .runners import (
     LANG,
     Check,
+    ProjectRuns,
     ToolEnvironment,
     check_file,
     check_in_scan,
@@ -52,6 +53,18 @@ def file_stamp(path: Path) -> FileStamp | None:
     except (FileNotFoundError, NotADirectoryError):
         return None
     return (stat.st_mtime_ns, stat.st_size) if S_ISREG(stat.st_mode) else None
+
+
+def _scan_paths(paths: list[Path]) -> dict[Path, bool]:
+    candidates: dict[Path, bool] = {}
+    for path in paths:
+        if path.is_dir():
+            candidates.update((p, True) for p in files(path, set(LANG.values())))
+        elif path.is_file():
+            candidates.setdefault(path, False)
+        else:
+            raise FileNotFoundError(str(path))
+    return candidates
 
 
 def settings_path() -> Path:
@@ -194,6 +207,9 @@ class Broker:
         path = settings_path()
         return _read_settings(path, file_stamp(path))
 
+    async def read_settings(self) -> LensSettings:
+        return await asyncio.to_thread(self.settings)
+
     def configure(self, patch: LensSettings) -> LensSettings:
         with _CONFIGURE_LOCK:
             path = settings_path()
@@ -309,22 +325,27 @@ class Broker:
         if not current:
             return []
         ws = self.workspace(binding.root)
-        existing_paths = {
-            binding.root / rel
-            for rel in {d.path for d in current}
-            if (binding.root / rel).is_file()
-        }
+        epoch = ws.binding_epoch
+        paths = {binding.root / d.path for d in current}
+        existing_paths = await asyncio.to_thread(lambda: {p for p in paths if p.is_file()})
+        binding.check_active()
         if existing_paths:
             await self.pool.invalidate_files(binding.root, existing_paths, timeout)
-        for rel in sorted({d.path for d in current}):
-            path = binding.root / rel
-            if not path.is_file():
+        for path in sorted(paths):
+            binding.check_active()
+            if ws.binding_epoch != epoch:
+                return self.blockers(binding)
+            rel = path.relative_to(binding.root).as_posix()
+            if path not in existing_paths:
                 for key in [k for k in ws.introduced if k[1] == rel]:
                     ws.introduced[key] = []
                 ws.diagnostics.pop(rel, None)
                 ws.failures.pop(rel, None)
                 continue
             check = await self.check(binding.root, path, timeout, False)
+            binding.check_active()
+            if ws.binding_epoch != epoch:
+                return self.blockers(binding)
             _reconcile_file_introduced(ws, rel, check)
             ws.diagnostics[rel] = check.diagnostics + incomplete(rel, check.failures)
             ws.failures[rel] = check.failures
@@ -411,28 +432,32 @@ class Broker:
             recent_events=sorted(events, key=lambda e: e.timestamp, reverse=True),
         )
 
-    def _remember_check(
-        self, root: Path, path: Path, stamp: FileStamp | None, check: Check
+    async def _remember_check(
+        self, root: Path, path: Path, stamp: FileStamp | None, check: Check, ws: Workspace, epoch: int
     ) -> None:
-        if stamp is not None and not check.failures and file_stamp(path) == stamp:
-            self.workspace(root).file_checks[path.relative_to(root).as_posix()] = (
-                stamp,
-                check,
-            )
+        if stamp is None or check.failures or await asyncio.to_thread(file_stamp, path) != stamp:
+            return
+        if self.workspaces.get(root) is ws and ws.binding_epoch == epoch:
+            ws.file_checks[path.relative_to(root).as_posix()] = (stamp, check)
 
     async def check(self, root: Path, path: Path, timeout: float, full: bool) -> Check:
-        stamp = file_stamp(path)
         ws = self.workspace(root)
         epoch = ws.binding_epoch
         ws.file_checks.pop(path.relative_to(root).as_posix(), None)
+        stamp = await asyncio.to_thread(file_stamp, path)
+        if ws.binding_epoch != epoch:
+            raise RuntimeError("LSP Lens workspace changed before the check")
         check = await check_file(self.pool, root, path, timeout, full)
-        if ws.binding_epoch == epoch:
-            self._remember_check(root, path, stamp, check)
+        await self._remember_check(root, path, stamp, check, ws, epoch)
         return check
 
     async def baseline_or_check(self, root: Path, path: Path, timeout: float) -> Check:
-        stamp = file_stamp(path)
-        checks = self.workspace(root).file_checks
+        ws = self.workspace(root)
+        epoch = ws.binding_epoch
+        stamp = await asyncio.to_thread(file_stamp, path)
+        if ws.binding_epoch != epoch:
+            raise RuntimeError("LSP Lens workspace changed before the baseline check")
+        checks = ws.file_checks
         rel = path.relative_to(root).as_posix()
         cached = checks.get(rel)
         if cached is not None and cached[0] != stamp:
@@ -513,7 +538,7 @@ class Broker:
     async def scan(
         self, root: Path, paths: list[str] | None, severity: Filter, timeout: float
     ) -> ScanResponse:
-        targets = [resolve_target(root, v) for v in paths or [None]]
+        targets = await asyncio.to_thread(lambda: [resolve_target(root, v) for v in paths or [None]])
         return await self.scan_bound(
             [(Binding(r, "", ""), p) for r, p in targets], severity, timeout
         )
@@ -577,37 +602,32 @@ class Broker:
                 paths[0].relative_to(root).as_posix() if len(set(paths)) == 1 else "."
             )
             try:
-                candidates: dict[Path, bool] = {}
-                for target in paths:
-                    binding.check_active()
-                    if target.is_dir():
-                        listing = await asyncio.to_thread(
-                            files, target, set(LANG.values())
-                        )
-                        binding.check_active()
-                        candidates.update((p, True) for p in listing)
-                    elif target.is_file():
-                        candidates.setdefault(target, False)
-                    else:
-                        raise FileNotFoundError(str(target))
-                project_runs: dict[tuple[Path, str], tuple[int, str]] = {}
+                candidates = await asyncio.to_thread(_scan_paths, paths)
+                binding.check_active()
+                project_runs: ProjectRuns = {}
                 for path, full in candidates.items():
                     binding.check_active()
                     if path in seen:
                         continue
                     seen.add(path)
                     rel = path.relative_to(root).as_posix()
-                    stamp = file_stamp(path)
+                    epoch = ws.binding_epoch
+                    stamp = await asyncio.to_thread(file_stamp, path)
+                    binding.check_active()
+                    if ws.binding_epoch != epoch:
+                        raise RuntimeError("LSP Lens workspace changed during scan")
                     ws.file_checks.pop(rel, None)
                     if any(k[1] == rel and rows for k, rows in ws.introduced.items()):
                         await self.pool.invalidate_files(root, {path}, timeout)
-                    epoch = ws.binding_epoch
+                        binding.check_active()
                     check = await check_in_scan(
                         self.pool, root, path, timeout, full, project_runs
                     )
                     binding.check_active()
-                    if ws.binding_epoch == epoch:
-                        self._remember_check(root, path, stamp, check)
+                    await self._remember_check(root, path, stamp, check, ws, epoch)
+                    binding.check_active()
+                    if ws.binding_epoch != epoch:
+                        raise RuntimeError("LSP Lens workspace changed during scan")
                     result = check.diagnostics + incomplete(rel, check.failures)
                     _reconcile_file_introduced(ws, rel, check)
                     added = Counter(map(fingerprint, check.diagnostics)) - Counter(

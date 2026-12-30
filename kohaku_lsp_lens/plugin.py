@@ -74,6 +74,31 @@ def git_workspace(root: Path) -> Path:
     return next((p for p in (root, *root.parents) if (p / ".git").exists()), root)
 
 
+def _commit_roots(
+    root: Path, command: str, roots: set[Path], ceiling: Path | None
+) -> tuple[set[Path], set[Path]]:
+    selected: set[Path] = set()
+    explicit: set[Path] = set()
+    for directories in commit_directories(command):
+        if not directories:
+            selected.update(roots)
+            continue
+        target = root
+        for value in directories:
+            target = target / Path(value).expanduser()
+        if ceiling is not None and not target.resolve().is_relative_to(ceiling.resolve()):
+            continue
+        if not target.is_dir():
+            if any("$" in value or "`" in value for value in directories):
+                selected.update(roots)
+            continue
+        project, _ = resolve_target(root, str(target))
+        repo = git_workspace(project)
+        selected.update(path for path in roots if git_workspace(path) == repo)
+        explicit.add(project)
+    return selected, explicit
+
+
 def render(d: DiagnosticItem) -> str:
     return (
         f"{d.path}:{d.line}:{d.column} [{d.source}/{d.code}] {d.message.replace(chr(10), ' ')}"
@@ -134,6 +159,7 @@ class LspLensPlugin(BasePlugin):
         for name in DOCS:
             tool = cast(LensTool, LensTool(name))
             tool.bind_project = self._attach
+            tool.lifecycle = lambda: self._lifecycle
             tools.append(tool)
         return tools
 
@@ -179,12 +205,14 @@ class LspLensPlugin(BasePlugin):
         self.bindings.add(binding)
         return binding
 
-    def _bind(self, ctx: ToolContext | None) -> Binding | None:
-        if self.context is None:
+    async def _bind(self, ctx: ToolContext | None) -> Binding | None:
+        context, lifecycle = self.context, self._lifecycle
+        if context is None:
             return None
-        self.binding = self._attach(
-            (ctx.working_dir if ctx else self.context.working_dir).resolve(), ctx
-        )
+        root = await asyncio.to_thread((ctx.working_dir if ctx else context.working_dir).resolve)
+        if self.context is not context or self._lifecycle != lifecycle:
+            return None
+        self.binding = self._attach(root, ctx)
         return self.binding
 
     async def _finish_disable(self) -> None:
@@ -201,10 +229,10 @@ class LspLensPlugin(BasePlugin):
         if self._lifecycle != lifecycle:
             return
         self.context = context
-        self._bind(None)
+        await self._bind(None)
 
     async def on_agent_start(self) -> None:
-        self._bind(None)
+        await self._bind(None)
 
     def _release_bindings(self) -> set[Path]:
         self.binding = None
@@ -230,16 +258,16 @@ class LspLensPlugin(BasePlugin):
             )
 
     async def on_agent_stop(self) -> None:
+        self._lifecycle += 1
         self._disabled_roots.update(self._release_bindings())
         await self._finish_disable()
 
     async def on_unload(self) -> None:
-        self._lifecycle += 1
         self.context = None
         await self.on_agent_stop()
 
-    def _settings(self) -> LensSettings:
-        base = BROKER.settings()
+    async def _settings(self) -> LensSettings:
+        base = await BROKER.read_settings()
         updates = {k: v for k, v in self.options.items() if k == "timeout_ms"}
         for key in ("auto_diagnostics", "commit_guard"):
             if key in self.options:
@@ -250,8 +278,9 @@ class LspLensPlugin(BasePlugin):
         tool = kwargs.get("tool_name")
         if tool not in {"write", "multi_edit", "bash"}:
             return None
-        settings = self._settings()
-        if not settings.enabled:
+        lifecycle = self._lifecycle
+        settings = await self._settings()
+        if lifecycle != self._lifecycle or not settings.enabled:
             return None
         ctx = kwargs.get("context")
         if not host_checks_allowed(ctx):
@@ -267,7 +296,7 @@ class LspLensPlugin(BasePlugin):
                     "Host diagnostics are unavailable in this confined context."
                 )
             return None
-        binding = self._bind(ctx)
+        binding = await self._bind(ctx)
         if binding is None:
             return None
         if tool == "bash":
@@ -284,40 +313,29 @@ class LspLensPlugin(BasePlugin):
                     or b.root.is_relative_to(Path(guard.cwd))
                 )
             }
-            selected: set[Binding] = set()
-            for directories in commit_directories(args["command"]):
-                if not directories:
-                    selected.update(candidates)
-                    continue
-                target = binding.root
-                for value in directories:
-                    target = target / Path(value).expanduser()
-                if (
-                    guard
-                    and guard.mode == "block"
-                    and not target.resolve().is_relative_to(Path(guard.cwd).resolve())
-                ):
-                    continue
-                if not target.is_dir():
-                    if any("$" in value or "`" in value for value in directories):
-                        selected.update(candidates)
-                    continue
-                project, _ = resolve_target(binding.root, str(target))
-                repo = git_workspace(project)
-                selected.update(b for b in candidates if git_workspace(b.root) == repo)
+            roots, projects = await asyncio.to_thread(
+                _commit_roots, binding.root, args["command"], {b.root for b in candidates},
+                Path(guard.cwd) if guard and guard.mode == "block" else None,
+            )
+            if not BROKER.attached(self, binding):
+                return None
+            selected = {b for b in candidates if b.root in roots and BROKER.attached(self, b)}
+            for project in projects:
                 explicit = Binding(project, binding.session, binding.agent)
                 if explicit not in selected and BROKER.blockers(explicit):
                     try:
-                        agent_target(binding.root, str(project), ctx)
+                        await asyncio.to_thread(agent_target, binding.root, str(project), ctx)
                     except PermissionError:
                         continue
+                    if not BROKER.attached(self, binding):
+                        return None
                     selected.add(explicit)
             messages = [
                 f"{b.root}: {render(d)}"
                 for b in sorted(selected, key=lambda b: str(b.root))
                 for d in await BROKER.refresh_blockers(b, settings.timeout_ms / 1000)
             ]
-            if messages:
+            if messages and BROKER.attached(self, binding):
                 raise PluginBlockError(
                     "🔴 STOP — fix LSP Lens errors introduced by this session before committing:\n"
                     + "\n".join(messages[: settings.max_blockers])
@@ -329,8 +347,8 @@ class LspLensPlugin(BasePlugin):
             return None
         if Path(value).suffix.lower() not in LANG:
             return None
-        target = edit_target(binding.root, value, ctx)
-        if target is None:
+        target = await asyncio.to_thread(edit_target, binding.root, value, ctx)
+        if target is None or not BROKER.attached(self, binding):
             return None
         root, path = target
         binding = self._attach(root, ctx)
@@ -374,16 +392,18 @@ class LspLensPlugin(BasePlugin):
         binding, path, before = pending
         if not BROKER.attached(self, binding):
             return None
-        settings = self._settings()
-        if not settings.enabled or not settings.auto_diagnostics:
+        settings = await self._settings()
+        if not BROKER.attached(self, binding) or not settings.enabled or not settings.auto_diagnostics:
             return None
         # Creating a manifest can change the project's root during the write itself.
         try:
             try:
-                project, resolved = agent_target(
-                    ctx.working_dir if ctx else binding.root, str(path), ctx
+                project, resolved = await asyncio.to_thread(
+                    agent_target, ctx.working_dir if ctx else binding.root, str(path), ctx
                 )
             except PermissionError:
+                return None
+            if not BROKER.attached(self, binding):
                 return None
             if resolved != path:
                 raise OSError("File target changed during the edit; retry diagnostics")

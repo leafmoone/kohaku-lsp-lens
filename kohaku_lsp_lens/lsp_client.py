@@ -15,6 +15,7 @@ from time import perf_counter
 from typing import Any, NotRequired, TypedDict
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
+from weakref import WeakValueDictionary
 
 from kohakuterrarium.utils.logging import get_logger
 
@@ -202,6 +203,30 @@ def project_root(workspace_root: Path, path: Path, language: str) -> Path:
     return workspace_root
 
 
+def _rust_root(workspace: Path, path: Path | None) -> Path:
+    root = project_root(workspace, path, "rust") if path is not None else workspace
+    if not (root / "Cargo.toml").is_file():
+        raise LspError("No Cargo.toml found inside the workspace")
+    return root
+
+
+def _read_document(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    return path.read_bytes().decode("utf-8-sig")
+
+
+def _watched_files(root: Path, paths: tuple[Path, ...]) -> tuple[list[dict], list[str]]:
+    uris = [path.as_uri() for path in paths]
+    changes = [{"uri": uri, "type": 2} for uri in (root.as_uri(), *uris)]
+    return changes, [uri_key(uri) for uri in uris]
+
+
+def _encode_frame(value: dict) -> bytes:
+    data = json.dumps({"jsonrpc": "2.0", **value}, ensure_ascii=False).encode()
+    return f"Content-Length: {len(data)}\r\n\r\n".encode() + data
+
+
 class LspClient:
     def __init__(self, root: Path, binary: str):
         self.root, self.binary = root, binary
@@ -218,6 +243,8 @@ class LspClient:
         self.ready = False
         self.diagnostics: dict[str, dict] = {}
         self.changed = asyncio.Event()
+        self._changed_during_read: set[str] = set()
+        self._write_lock = asyncio.Lock()
         self.lock = asyncio.Lock()
         self.last_latency_ms: float | None = None
         self.idle: asyncio.TimerHandle | None = None
@@ -237,7 +264,9 @@ class LspClient:
                 )
             return
         loop = asyncio.get_running_loop()
-        program, *args = command(self.binary, SERVER_ARGS[self.server])
+        program, *args = await asyncio.to_thread(
+            command, self.binary, SERVER_ARGS[self.server].copy()
+        )
         options = {}
         if self.server == "rust-analyzer":
             options = {
@@ -292,15 +321,30 @@ class LspClient:
         await self.notify("initialized", {})
         self.ready = True
 
-    async def _write(self, value: dict) -> None:
-        if self.process is None or self.process.stdin is None:
+    def _invalidate_diagnostics(self, key: str) -> None:
+        self.diagnostics.pop(key, None)
+        self._changed_during_read.add(key)
+
+    async def _write(self, value: dict, invalidate: str | None) -> None:
+        process = self.process
+        if process is None or process.stdin is None:
             raise TransportError("Language server is not running")
-        data = json.dumps({"jsonrpc": "2.0", **value}, ensure_ascii=False).encode()
         try:
-            self.process.stdin.write(
-                f"Content-Length: {len(data)}\r\n\r\n".encode() + data
-            )
-            await self.process.stdin.drain()
+            # The reader also writes replies. Keep wire order while encoding buffers.
+            async with self._write_lock:
+                if invalidate is not None or value.get("method") in {
+                    "textDocument/didSave",
+                    "workspace/didChangeWatchedFiles",
+                }:
+                    frame = await asyncio.to_thread(_encode_frame, value)
+                else:
+                    frame = _encode_frame(value)
+                if self.process is not process or process.returncode is not None:
+                    raise TransportError("Language server is not running")
+                if invalidate is not None:
+                    self._invalidate_diagnostics(invalidate)
+                process.stdin.write(frame)
+            await process.stdin.drain()
         except OSError as exc:
             raise TransportError("Language server input stream closed") from exc
 
@@ -312,7 +356,7 @@ class LspClient:
         future = asyncio.get_running_loop().create_future()
         self.pending[key] = future
         try:
-            await self._write({"id": key, "method": method, "params": params})
+            await self._write({"id": key, "method": method, "params": params}, None)
             return await future
         except asyncio.CancelledError:
             if self.ready and self.process and self.process.returncode is None:
@@ -324,11 +368,12 @@ class LspClient:
             self.pending.pop(key, None)
 
     async def notify(self, method: str, params: dict) -> None:
-        await self._write({"method": method, "params": params})
+        await self._write({"method": method, "params": params}, None)
 
     async def _read(self) -> None:
-        assert self.process is not None and self.process.stdout is not None
-        stream = self.process.stdout
+        process = self.process
+        assert process is not None and process.stdout is not None
+        stream = process.stdout
         try:
             while True:
                 header = await stream.readuntil(b"\r\n\r\n")
@@ -339,11 +384,34 @@ class LspClient:
                 length = int(headers[b"content-length"])
                 if not 0 < length <= 32 * 1024 * 1024:
                     raise LspError("Invalid LSP frame length")
-                msg = json.loads(await stream.readexactly(length))
+                data = await stream.readexactly(length)
+                self._changed_during_read.clear()
+                msg = (
+                    await asyncio.to_thread(json.loads, data)
+                    if length >= 64 * 1024
+                    else json.loads(data)
+                )
+                del data
+                if self.process is not process:
+                    return
                 method = msg.get("method")
                 if method == "textDocument/publishDiagnostics":
                     params = msg["params"]
-                    self.diagnostics[uri_key(params["uri"])] = params
+                    key = await asyncio.to_thread(uri_key, params["uri"])
+                    if self.process is not process:
+                        return
+                    # Discard stale packets even when the server omits the version.
+                    if key in self._changed_during_read:
+                        continue
+                    # Pyright clears a closed overlay with an unversioned empty
+                    # packet. It can arrive after didOpen for the same path.
+                    if (
+                        self.server == "pyright-langserver"
+                        and params.get("version") is None
+                        and not params["diagnostics"]
+                    ):
+                        continue
+                    self.diagnostics[key] = params
                     self.changed.set()
                 elif method and "id" in msg:
                     result = None
@@ -354,7 +422,7 @@ class LspClient:
                         ]
                     elif method == "workspace/workspaceFolders":
                         result = [{"uri": self.root.as_uri(), "name": self.root.name}]
-                    await self._write({"id": msg["id"], "result": result})
+                    await self._write({"id": msg["id"], "result": result}, None)
                 elif (
                     future := self.pending.get(msg.get("id"))
                 ) is not None and not future.done():
@@ -397,7 +465,7 @@ class LspClient:
             )
             self.inferred_js_configured = True
         uri = path.as_uri()
-        key = uri_key(uri)
+        key = await asyncio.to_thread(uri_key, uri)
         if language == "python":
             # Lens reads from disk, not unsaved buffers. Retain one overlay so
             # Pyright does not mix types from disk with stale open dependencies.
@@ -410,34 +478,31 @@ class LspClient:
             if old[2] == text:
                 return uri, old[1]
         version = old[1] + 1 if old else 1
-        self.diagnostics.pop(key, None)
+        if old:
+            method = "textDocument/didChange"
+            params = {
+                "textDocument": {"uri": uri, "version": version},
+                "contentChanges": [{"text": text}],
+            }
+        else:
+            method = "textDocument/didOpen"
+            params = {
+                "textDocument": {
+                    "uri": uri,
+                    "version": version,
+                    "languageId": {
+                        "typescript": {".tsx": "typescriptreact"},
+                        "javascript": {".jsx": "javascriptreact"},
+                    }.get(language, {}).get(path.suffix, language),
+                    "text": text,
+                }
+            }
         # A cancelled notification sequence leaves the server's overlay uncertain.
         self.ready = False
+        await self._write({"method": method, "params": params}, key)
         if old:
             await self.notify(
-                "textDocument/didChange",
-                {
-                    "textDocument": {"uri": uri, "version": version},
-                    "contentChanges": [{"text": text}],
-                },
-            )
-            await self.notify(
                 "textDocument/didSave", {"textDocument": {"uri": uri}, "text": text}
-            )
-        else:
-            await self.notify(
-                "textDocument/didOpen",
-                {
-                    "textDocument": {
-                        "uri": uri,
-                        "version": version,
-                        "languageId": {
-                            "typescript": {".tsx": "typescriptreact"},
-                            "javascript": {".jsx": "javascriptreact"},
-                        }.get(language, {}).get(path.suffix, language),
-                        "text": text,
-                    }
-                },
             )
         self.open_documents[key] = (uri, version, text)
         self.ready = True
@@ -448,18 +513,21 @@ class LspClient:
         self.ready = False
         await self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         del self.open_documents[key]
-        self.diagnostics.pop(key, None)
+        self._invalidate_diagnostics(key)
         self.ready = True
 
     async def refresh_open(self, language: str, paths: set[Path] | None) -> None:
-        for key, (uri, _, _) in tuple(self.open_documents.items()):
-            path = uri_path(uri)
+        for key, document in tuple(self.open_documents.items()):
+            path = uri_path(document[0])
             if paths is not None and path not in paths:
                 continue
-            if path.is_file():
-                await self.update(path, language, path.read_bytes().decode("utf-8-sig"))
-            else:
+            text = await asyncio.to_thread(_read_document, path)
+            if self.open_documents.get(key) is not document:
+                continue
+            if text is None:
                 await self.close_document(key)
+            else:
+                await self.update(path, language, text)
 
     async def check(self, path: Path, language: str, text: str) -> list[dict]:
         start = perf_counter()
@@ -474,7 +542,7 @@ class LspClient:
                 rows.extend(tsserver_diagnostic(row) for row in body)
             self.last_latency_ms = (perf_counter() - start) * 1000
             return rows
-        uri = uri_key(uri)
+        uri = await asyncio.to_thread(uri_key, uri)
         while True:
             self.changed.clear()
             if self.reader is None or self.reader.done():
@@ -537,6 +605,7 @@ class LspPool:
         self.clients: dict[PoolKey, LspClient] = {}
         self.stopping: dict[Path | None, asyncio.Task[int]] = {}
         self.owners: dict[PoolKey, set[Path]] = {}
+        self._rust_lookups = WeakValueDictionary[Path, asyncio.Lock]()
 
     async def call(
         self,
@@ -550,24 +619,27 @@ class LspPool:
         params: dict,
     ) -> Any:
         workspace = root
-        if language == "rust":
-            if path is not None:
-                root = project_root(workspace, path, language)
-            if not (root / "Cargo.toml").is_file():
-                raise LspError("No Cargo.toml found inside the workspace")
-        key = (root, language, binary)
         if None in self.stopping or workspace in self.stopping:
             raise LspError("Language servers are stopping for this workspace")
-        if key not in self.clients:
-            self.clients[key] = LspClient(root, binary)
-        self.owners.setdefault(key, set()).add(workspace)
-        client = self.clients[key]
         async with asyncio.timeout(timeout):
+            if language == "rust":
+                # Keep discovery in request order until we know which client to lock.
+                lookup = self._rust_lookups.setdefault(workspace, asyncio.Lock())
+                async with lookup:
+                    root = await asyncio.to_thread(_rust_root, workspace, path)
+                    if self._rust_lookups.get(workspace) is not lookup:
+                        raise LspError("Workspace stopped during Cargo discovery")
+            key = (root, language, binary)
+            if key not in self.clients:
+                self.clients[key] = LspClient(root, binary)
+            self.owners.setdefault(key, set()).add(workspace)
+            client = self.clients[key]
             async with client.lock:
                 if (
                     None in self.stopping
                     or workspace in self.stopping
                     or self.clients.get(key) is not client
+                    or workspace not in self.owners.get(key, ())
                 ):
                     raise LspError(
                         "Language server became unavailable before this request"
@@ -592,7 +664,10 @@ class LspPool:
             await client.start()
             if operation == "diagnostics" and path is not None:
                 return await client.check(path, key[1], text)
-            if operation == "textDocument/formatting" and not client.supports_formatting:
+            if (
+                operation == "textDocument/formatting"
+                and not client.supports_formatting
+            ):
                 raise LspError(f"{client.server} does not support document formatting")
             if operation == "textDocument/rename":
                 # Rename ranges must refer to disk, including other open buffers.
@@ -651,33 +726,34 @@ class LspPool:
             for key, client in tuple(self.clients.items()):
                 if root in self.owners.get(key, ()):
                     async with client.lock:
-                        if self.clients.get(key) is client:
+                        if self.clients.get(key) is client and root in self.owners[key]:
                             await client.refresh_open(key[1], paths)
 
     async def invalidate_files(
         self, root: Path, paths: set[Path], timeout: float
     ) -> None:
         async with asyncio.timeout(timeout):
+            watched = None
             for key, client in tuple(self.clients.items()):
-                if root in self.owners.get(key, ()):
-                    async with client.lock:
-                        if self.clients.get(key) is client:
-                            await client.notify(
-                                "workspace/didChangeWatchedFiles",
-                                {
-                                    "changes": [
-                                        {"uri": root.as_uri(), "type": 2},
-                                        *(
-                                            {"uri": p.as_uri(), "type": 2}
-                                            for p in paths
-                                        ),
-                                    ]
-                                },
-                            )
-                            for p in paths:
-                                doc_key = uri_key(p.as_uri())
-                                if doc_key in client.open_documents:
-                                    await client.close_document(doc_key)
+                if root not in self.owners.get(key, ()):
+                    continue
+                async with client.lock:
+                    if (
+                        self.clients.get(key) is not client
+                        or root not in self.owners[key]
+                    ):
+                        continue
+                    if watched is None:
+                        watched = await asyncio.to_thread(
+                            _watched_files, root, tuple(paths)
+                        )
+                    changes, doc_keys = watched
+                    await client.notify(
+                        "workspace/didChangeWatchedFiles", {"changes": changes}
+                    )
+                    for doc_key in doc_keys:
+                        if doc_key in client.open_documents:
+                            await client.close_document(doc_key)
 
     async def stop_workspace(self, root: Path) -> int:
         return await self._stop(root)
@@ -688,6 +764,11 @@ class LspPool:
     async def _stop(self, root: Path | None) -> int:
         task = self.stopping.get(root)
         if task is None:
+            # Discovery can finish after even a complete stop with no active clients.
+            if root is None:
+                self._rust_lookups.clear()
+            else:
+                self._rust_lookups.pop(root, None)
             task = self.stopping[root] = asyncio.create_task(self._shutdown(root))
         return await asyncio.shield(task)
 
